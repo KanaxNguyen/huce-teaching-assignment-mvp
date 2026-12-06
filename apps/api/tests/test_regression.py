@@ -1,98 +1,99 @@
-import pytest
-import os
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+"""Self-contained regressions; never connect to a developer's persistent DB."""
+from datetime import date
 
-# Use absolute path to the database
-db_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../storage/database/huce_test.db"))
-engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
-SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+import pytest
+from openpyxl import load_workbook
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session
+
+from app.db.session import Base
+from app.exporters.excel import export_latest
+from app.models.entities import (
+    Assignment, ClassSection, ClassSession, Constraint, Course, Lecturer,
+    LecturerCourseCapability, OptimizationRun, Semester,
+)
+from app.optimization.occurrences import meeting_occurrences
+from app.optimization.solver import _slot_match, solve
+from app.services.importer import dashboard
+
 
 @pytest.fixture
 def db():
-    db = SessionLocal()
-    yield db
-    db.close()
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine, expire_on_commit=False) as session:
+        semester = Semester(name="Regression", department_name="Toán", head_name="QA",
+                            start_date=date(2026, 8, 3), end_date=date(2027, 1, 31))
+        lecturer = Lecturer(code="REG-A", canonical_name="Regression lecturer")
+        course = Course(code="REG-M1", name="Regression course")
+        session.add_all([semester, lecturer, course]); session.flush()
+        session.add(LecturerCourseCapability(lecturer_id=lecturer.id, course_id=course.id,
+                                            allowed=True, confirmed=True))
+        classes = []
+        for index in range(158):
+            item = ClassSection(semester_id=semester.id, course_id=course.id, class_code=f"REG-{index:03}",
+                                credits=1, source_file="generated", source_sheet="QA", source_row=index + 1)
+            session.add(item); session.flush()
+            first = 1 + 3 * ((index // 7) % 5)
+            session.add(ClassSession(class_id=item.id, weekday=2 + index % 7,
+                start_period=first, end_period=first + 2, active_weeks=[index // 35 + 1],
+                raw_weeks="generated", room="QA", source_row=index + 1))
+            classes.append(item)
+        # Five class-specific denials plus one hard absence leave exactly six.
+        for item in classes[:5]:
+            session.add(Constraint(semester_id=semester.id, name="Do not assign", constraint_type="FORBIDDEN_ASSIGNMENT",
+                hardness="hard", weight=1, lecturer_id=lecturer.id, target={"class_id": item.id}, active=True, confirmed=True))
+        absence = Constraint(semester_id=semester.id, name="Thursday week one", constraint_type="UNAVAILABLE",
+            hardness="hard", weight=1, lecturer_id=lecturer.id,
+            target={"weekday": 5, "periods": [4, 5, 6], "weeks": [1]}, active=True, confirmed=True)
+        session.add(absence); session.commit()
+        run = solve(session, 5, False, semester.id)
+        session.info.update(semester_id=semester.id, lecturer_id=lecturer.id, absence_id=absence.id,
+                            run_id=run.id, expected_unassigned={*[item.id for item in classes[:5]], classes[10].id})
+        yield session
+    engine.dispose()
+
 
 def test_hard_unavailable_not_bypassed(db):
-    from app.models.entities import ClassSection, Constraint, Semester, Lecturer
-    from app.optimization.occurrences import meeting_occurrences
-    from app.optimization.solver import _slot_match
-    from sqlalchemy import select
-    from sqlalchemy.orm import selectinload
-    
-    semester = db.scalar(select(Semester).where(Semester.id == 2))
-    assert semester is not None, "Semester 2 not found"
-    
-    khien = db.scalar(select(Lecturer).where(Lecturer.canonical_name == "Trần Văn Khiên"))
-    assert khien
-    # Find Khiên's T5 4-6 constraint
-    c_khien = None
-    for c in db.scalars(select(Constraint).where(Constraint.lecturer_id == khien.id, Constraint.constraint_type == 'unavailable')).all():
-        if c.target.get("weekday") == 5 and 4 in c.target.get("periods", []):
-            c_khien = c
-            break
-    
-    g_71kte = db.scalar(select(ClassSection).options(selectinload(ClassSection.sessions)).where(ClassSection.class_code == "71KTE", ClassSection.course_id == 4))
-    
-    s_71kte_t5 = [s for s in g_71kte.sessions if s.weekday == 5][0]
-    
-    occ = meeting_occurrences(s_71kte_t5, semester, c_khien.target)
-    assert len(occ) > 0, "Khiên's constraint must overlap 71KTE T5 session"
-    assert _slot_match(s_71kte_t5, c_khien.target, semester) is True
+    semester = db.get(Semester, db.info["semester_id"])
+    absence = db.get(Constraint, db.info["absence_id"])
+    run = db.get(OptimizationRun, db.info["run_id"])
+    meetings = db.scalars(select(ClassSession)).all()
+    conflicts = [s for s in meetings if _slot_match(s, absence.target, semester)]
+    assert len(conflicts) == 1
+    assert meeting_occurrences(conflicts[0], semester, absence.target)
+    assigned_ids = set(db.scalars(select(Assignment.class_id).where(Assignment.run_id == run.id)))
+    assert conflicts[0].class_id not in assigned_ids
 
-    g_71kde2 = db.scalar(select(ClassSection).options(selectinload(ClassSection.sessions)).where(ClassSection.class_code == "71KDE2"))
-    s_71kde2_t5 = [s for s in g_71kde2.sessions if s.weekday == 5][0]
-    assert _slot_match(s_71kde2_t5, c_khien.target, semester) is True
 
-    thuy = db.scalar(select(Lecturer).where(Lecturer.canonical_name == "Vũ Thị Thủy"))
-    c_thuy = None
-    for c in db.scalars(select(Constraint).where(Constraint.lecturer_id == thuy.id, Constraint.constraint_type == 'unavailable')).all():
-        if c.target.get("weekday") == 5 and 4 in c.target.get("periods", []):
-            c_thuy = c
-            break
+def test_export_unassigned_fallback(db, tmp_path):
+    file = export_latest(db, tmp_path, db.info["semester_id"])
+    book = load_workbook(file)
+    try:
+        rows = list(book["Phân công"].values)[2:]
+        assert len(rows) == 158
+        unassigned = [row for row in rows if row[12] == "Chưa phân công"]
+        assert len(unassigned) == 6
+        assert all(row[12] for row in rows)
+    finally:
+        book.close()
 
-    g_71kte_thuy = db.scalar(select(ClassSection).options(selectinload(ClassSection.sessions)).where(ClassSection.class_code == "71KTE", ClassSection.id == 368))
-    s_71kte_thuy_t5 = [s for s in g_71kte_thuy.sessions if s.weekday == 5][0]
-    assert _slot_match(s_71kte_thuy_t5, c_thuy.target, semester) is True
-
-def test_export_unassigned_fallback(db):
-    import openpyxl
-    from pathlib import Path
-    excel_path = Path("FINAL_TKB_HUCE_HK1_2026_2027.xlsx")
-    if not excel_path.exists():
-        excel_path = Path(__file__).resolve().parents[3] / "FINAL_TKB_HUCE_HK1_2026_2027.xlsx"
-    assert excel_path.exists(), f"FINAL_TKB file not found at {excel_path}"
-    wb = openpyxl.load_workbook(excel_path, data_only=True)
-    ws = wb["Phân công chi tiết"]
-    unassigned_checked = 0
-    for r in range(5, ws.max_row + 1):
-        status = ws.cell(r, 8).value
-        lec = ws.cell(r, 7).value
-        if status == "CHƯA PHÂN CÔNG":
-            assert lec == "Chưa phân công"
-            unassigned_checked += 1
-    assert unassigned_checked > 0, "Expected at least one unassigned row in export"
 
 def test_run_persistence_unassigned(db):
-    with open("apps/api/app/optimization/solver.py") as f:
-        content = f.read()
-    assert "flag_modified(run, \"summary\")" in content
+    db.expire_all()
+    run = db.get(OptimizationRun, db.info["run_id"])
+    assert {item["class_id"] for item in run.summary["unassigned"]} == db.info["expected_unassigned"]
+
 
 def test_dashboard_metrics(db):
-    from app.services.importer import dashboard
-    metrics = dashboard(db, 2)
-    assert "unassigned_classes" in metrics
-    assert "optimization_status" in metrics
+    metrics = dashboard(db, db.info["semester_id"])
     assert metrics["classes"] == 158
     assert metrics["unassigned_classes"] == 6
+    assert metrics["optimization_status"] == "optimal"
+
 
 def test_solver_maximum_valid_solution(db):
-    from app.models.entities import OptimizationRun, Assignment
-    from sqlalchemy import select, func
-    run = db.scalars(select(OptimizationRun).where(OptimizationRun.semester_id == 2).order_by(OptimizationRun.id.desc())).first()
-    assert run is not None, "OptimizationRun for semester 2 must exist"
+    run = db.get(OptimizationRun, db.info["run_id"])
     assert run.status == "optimal"
-    assert len(run.summary.get("unassigned", [])) == 6
-    assigned_count = db.scalar(select(func.count(Assignment.id)).where(Assignment.run_id == run.id))
-    assert assigned_count == 152
+    assert len(run.summary["unassigned"]) == 6
+    assert db.scalar(select(func.count(Assignment.id)).where(Assignment.run_id == run.id)) == 152

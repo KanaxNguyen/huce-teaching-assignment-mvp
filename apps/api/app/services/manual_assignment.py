@@ -55,11 +55,14 @@ def check_assignment_change(db: Session, semester_id: int, class_id: int, lectur
                       if len(_plain_text(group.course.name)) >= 3 and _plain_text(c.name) == _plain_text(group.course.name)}
     equivalent_ids.add(group.course_id)
     caps = [c for c in context['caps'] if c.lecturer_id == lecturer_id]
-    forbidden = any(c.course_id == group.course_id and not c.allowed for c in caps)
+    forbidden = any(c.course_id == group.course_id and not c.allowed and c.source != "HYPOTHETICAL_ALL" for c in caps)
     eligible = any(c.course_id in equivalent_ids and c.allowed and c.source != "HYPOTHETICAL_ALL" and
                    (c.confirmed or (policy and policy.allow_provisional_capability)) and
                    (semester.department_id is None or c.department_id in {None, semester.department_id}) for c in caps)
-    if forbidden or not eligible: reasons.append("COURSE_CAPABILITY_MISSING")
+    if forbidden:
+        reasons.append("COURSE_CAPABILITY_FORBIDDEN")
+    elif not eligible:
+        reasons.append("COURSE_CAPABILITY_MISSING")
     if semester.department_id and lecturer.department_id not in {None, semester.department_id}:
         reasons.append("LECTURER_DEPARTMENT_MISMATCH")
     lecturer_constraints = [c for c in context['constraints'] if c.lecturer_id == lecturer_id]
@@ -71,7 +74,9 @@ def check_assignment_change(db: Session, semester_id: int, class_id: int, lectur
         matches = [_slot_match(s, target, semester) for s in group.sessions]
         if kind in {"AVOID_DAYS", "PREFERRED_DAYS"}:
             matches = [s.weekday in (target.get("weekdays") or []) for s in group.sessions]
-        if kind in {"UNAVAILABLE", "BUSY_EVENT", "AVOID_PERIOD", "AVOID_DAYS"} and any(matches): reasons.append("HARD_AVAILABILITY_CONFLICT")
+        if kind in {"UNAVAILABLE", "BUSY_EVENT", "AVOID_PERIOD", "AVOID_DAYS"} and any(matches):
+            is_seminar = c.constraint_type.casefold() in {"seminar", "seminar_commitment"} or (kind == "BUSY_EVENT" and target.get("context_type") == "SEMINAR")
+            reasons.append("HARD_SEMINAR_CONFLICT" if is_seminar else "HARD_AVAILABILITY_CONFLICT")
         if kind in {"PREFERRED", "PREFERRED_DAYS"} and not all(matches): reasons.append("HARD_PREFERENCE_CONFLICT")
     for constraint in context['constraints']:
         if _normalized_type(constraint.constraint_type) == 'REQUIRED_ASSIGNMENT' and constraint.hardness == "hard" and constraint.target.get("class_id") == class_id and constraint.lecturer_id != lecturer_id:
@@ -147,6 +152,20 @@ def check_assignment_change(db: Session, semester_id: int, class_id: int, lectur
                         current = current + 1 if index in occupied else 0
                         longest = max(longest, current)
                     if longest > limit: reasons.append("MAX_WORKLOAD_EXCEEDED")
+        elif kind == "MIN_FREE_MORNING_PER_WEEK":
+            # Match the solver's actual-week/date scope. A free morning is a
+            # weekday (T2..T6) with no teaching period in 1..6 that week.
+            limit = int(target.get("value") or target.get("numeric_value") or 1)
+            max_busy = max(0, 5 - limit)
+            busy_by_week = {}
+            for item in workload_groups:
+                for session in item.sessions:
+                    if session.weekday not in {2, 3, 4, 5, 6} or session.end_period < 1 or session.start_period > 6:
+                        continue
+                    for week, _ in meeting_occurrences(session, semester, target):
+                        busy_by_week.setdefault(week, set()).add(session.weekday)
+            if any(len(days) > max_busy for days in busy_by_week.values()):
+                reasons.append("MAX_WORKLOAD_EXCEEDED")
     warnings = []
     if group.locked_assignment and group.assigned_lecturer_id != lecturer_id:
         warnings.append("CURRENTLY_LOCKED_TO_OTHER_LECTURER")
@@ -166,7 +185,9 @@ def apply_manual_assignment(
     lock: bool = False,
     allow_override_lock: bool = False,
     override_reason: str = "",
-    user: str = "Human Operator",
+    user: str = "",
+    *,
+    pending_changes: dict | None = None,
 ) -> dict:
     group = db.get(ClassSection, class_id)
     if not group or group.semester_id != semester_id:
@@ -181,15 +202,33 @@ def apply_manual_assignment(
             "current_locked_lecturer_id": group.assigned_lecturer_id,
         }
 
-    result = check_assignment_change(db, semester_id, class_id, lecturer_id)
+    context = assignment_check_context(db, semester_id)
+    if pending_changes is not None:
+        context["state"].update(pending_changes)
+    result = check_assignment_change(db, semester_id, class_id, lecturer_id, context=context)
     if not result["valid"]:
         return result
+
+    # A confirmed merge is one teaching task. Validate every member before
+    # changing the anchor; a peer can have a class-specific prohibition or a
+    # different exact course capability even when the anchor is eligible.
+    peers = [peer for peer in context["groups"].values()
+             if peer.id != group.id and confirmed_merge(group, peer)]
+    for peer in peers:
+        if peer.locked_assignment and peer.assigned_lecturer_id != lecturer_id:
+            return {"valid": False, "blocking_reasons": ["MERGED_LOCK_CONFLICT"], "warnings": [], "affected_groups": [peer.id]}
+        peer_result = check_assignment_change(db, semester_id, peer.id, lecturer_id, context=context)
+        if not peer_result["valid"]:
+            return {**peer_result, "affected_groups": sorted({peer.id, *peer_result.get("affected_groups", [])})}
 
     previous_lecturer_id = group.assigned_lecturer_id
     was_locked = group.locked_assignment
 
     if was_locked and previous_lecturer_id != lecturer_id:
+        if not isinstance(override_reason, str) or len(override_reason.strip()) < 5 or not isinstance(user, str) or not user.strip():
+            return {"valid": False, "blocking_reasons": ["OVERRIDE_APPROVAL_REQUIRED"], "warnings": [], "affected_groups": [class_id]}
         from app.models.entities import ValidationIssue
+        from datetime import datetime, timezone
         audit = ValidationIssue(
             semester_id=semester_id,
             severity="info",
@@ -202,6 +241,8 @@ def apply_manual_assignment(
                 "was_locked": was_locked,
                 "reason": override_reason or "Phân công ghi đè thủ công",
                 "performed_by": user,
+                "performed_at": datetime.now(timezone.utc).isoformat(),
+                "bypassed_rules": [],
             },
             resolution_status="RESOLVED",
         )
@@ -212,19 +253,23 @@ def apply_manual_assignment(
 
     group.assigned_lecturer_id = lecturer_id
     group.locked_assignment = lock
+    if group.resolution_status == "ESCALATED":
+        group.resolution_notes = None
+    group.resolution_status = "MANUALLY_RESOLVED"
     try:
         changes = {group.id: (lecturer_id, group.assignment_source, lock)}
-        peers = db.scalars(select(ClassSection).where(ClassSection.semester_id == semester_id)).all()
         for peer in peers:
-            if peer.id != group.id and confirmed_merge(group, peer):
-                if peer.locked_assignment and peer.assigned_lecturer_id != lecturer_id:
-                    db.rollback()
-                    return {"valid": False, "blocking_reasons": ["MERGED_LOCK_CONFLICT"], "warnings": [], "affected_groups": [peer.id]}
-                peer.assigned_lecturer_id = lecturer_id
-                peer.assignment_source = group.assignment_source
-                changes[peer.id] = (lecturer_id, peer.assignment_source, peer.locked_assignment)
-        save_manual_version(db, semester_id, changes)
-        db.commit()
+            peer.assigned_lecturer_id = lecturer_id
+            peer.assignment_source = group.assignment_source
+            if peer.resolution_status == "ESCALATED":
+                peer.resolution_notes = None
+            peer.resolution_status = "MANUALLY_RESOLVED"
+            changes[peer.id] = (lecturer_id, peer.assignment_source, peer.locked_assignment)
+        if pending_changes is None:
+            save_manual_version(db, semester_id, changes)
+            db.commit()
+        else:
+            pending_changes.update(changes)
     except Exception:
         db.rollback()
         raise

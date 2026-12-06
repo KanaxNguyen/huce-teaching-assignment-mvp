@@ -30,6 +30,15 @@ describe("backend proxy", () => {
     expect(second.get("authorization")).toBe("Bearer hf_abc");
   });
 
+  it("forwards a short lived Vercel OIDC token only to a Vercel backend", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => ok());
+    const request = new Request("https://frontend.vercel.app/p", { headers: { "x-vercel-oidc-token": "preview-oidc" } });
+    await proxyToBackend(request, ["health"], { ...env, BACKEND_API_URL: "https://api.vercel.app" });
+    await proxyToBackend(request, ["health"], env);
+    expect(new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers).get("x-vercel-trusted-oidc-idp-token")).toBe("preview-oidc");
+    expect(new Headers((fetchMock.mock.calls[1][1] as RequestInit).headers).get("x-vercel-trusted-oidc-idp-token")).toBeNull();
+  });
+
   it("retries while the sleeping backend answers with an HTML page, then succeeds", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => html()).mockImplementationOnce(async () => new Response("", { status: 503 })).mockImplementation(async () => ok());
@@ -58,5 +67,14 @@ describe("backend proxy", () => {
     expect(response.status).toBe(422);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(backendNotReady(new Response("", { status: 404, headers: { "content-type": "application/json" } }))).toBe(false);
+  });
+
+  it("explains when the configured backend application no longer exists", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(
+      { status: "error", code: 404, message: "Application not found" }, { status: 404 },
+    ));
+    const response = await proxyToBackend(new Request("https://x/p"), ["semesters"], env);
+    expect(response.status).toBe(503);
+    expect((await response.json()).detail).toContain("kết nối backend");
   });
 });

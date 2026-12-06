@@ -1,5 +1,9 @@
 from collections import defaultdict
+from datetime import datetime, timezone
+from hashlib import sha256
 from io import BytesIO
+import json
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
@@ -13,8 +17,8 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.entities import (
     ClassSection, Course, HistoricalEvidence, Lecturer, LecturerAlias,
-    LecturerCourseCapability, LecturerSemesterProfile, NormalizedPreferenceDraft,
-    Semester,
+    LecturerCourseCapability, LecturerIdentityAudit, LecturerSemesterProfile, NormalizedPreferenceDraft,
+    Semester, ValidationIssue,
 )
 from app.services.lecturer_master import confirm_alias, dependencies, merge_lecturers, normalize_identity, relink_source_identity
 
@@ -44,6 +48,9 @@ class CapabilityInput(BaseModel):
     course_id: int
     allowed: bool
     confirmed: bool = True
+    actor: str = Field(default="Human Operator", max_length=200)
+    confirm_locked_impact: bool = False
+    impact_token: str | None = Field(default=None, max_length=64)
 
 
 class IdentityCorrection(BaseModel):
@@ -186,18 +193,100 @@ def participation(lecturer_id: int, payload: ParticipationInput, semester_id: in
     return {"saved": True}
 
 
+def _capability_equivalent_course_ids(db: Session, course_id: int) -> set[int]:
+    from app.services.capability_resolution import _plain_text
+    course = db.get(Course, course_id)
+    normalized = _plain_text(course.name) if course else ""
+    return {course_id, *(c.id for c in db.scalars(select(Course))
+                         if len(normalized) >= 3 and _plain_text(c.name) == normalized)}
+
+
+def _capability_impact(db: Session, lecturer_id: int, course_id: int, *, allowed: bool = False, confirmed: bool = True) -> dict:
+    """Preview every locked class affected by this master capability change."""
+    item = db.scalar(select(LecturerCourseCapability).where(
+        LecturerCourseCapability.lecturer_id == lecturer_id, LecturerCourseCapability.course_id == course_id))
+    locked = list(db.execute(
+            select(ClassSection, Course, Semester).join(Course, ClassSection.course_id == Course.id)
+            .join(Semester, ClassSection.semester_id == Semester.id).where(
+                ClassSection.assigned_lecturer_id == lecturer_id,
+                ClassSection.course_id.in_(_capability_equivalent_course_ids(db, course_id)),
+                ClassSection.locked_assignment.is_(True)).order_by(Semester.id, ClassSection.id))
+    )
+    # A capability can also qualify courses with equivalent names. Check the
+    # proposed capability in memory so a GET preview never mutates the master.
+    from app.services.manual_assignment import assignment_check_context, check_assignment_change
+    contexts = {}
+    replacement = SimpleNamespace(lecturer_id=lecturer_id, course_id=course_id, allowed=allowed,
+                                  confirmed=confirmed, source="MANUAL", department_id=item.department_id if item else None)
+    affected = []
+    for section, course, semester in locked:
+        if semester.id not in contexts:
+            context = assignment_check_context(db, semester.id)
+            context["caps"] = [cap for cap in context["caps"] if (cap.lecturer_id, cap.course_id) != (lecturer_id, course_id)] + [replacement]
+            contexts[semester.id] = context
+        result = check_assignment_change(db, semester.id, section.id, lecturer_id, context=contexts[semester.id])
+        if set(result["blocking_reasons"]) & {"COURSE_CAPABILITY_MISSING", "COURSE_CAPABILITY_FORBIDDEN"}:
+            affected.append({"id": section.id, "class_code": section.class_code, "course_code": course.code,
+                             "semester_id": semester.id, "semester_name": semester.name})
+    before = {"allowed": item.allowed, "confirmed": item.confirmed, "source": item.source} if item else None
+    fingerprint = json.dumps({"lecturer_id": lecturer_id, "course_id": course_id,
+                              "before": before, "allowed": allowed, "confirmed": confirmed,
+                              "affected": affected}, sort_keys=True, ensure_ascii=False)
+    return {"affected_locked_classes": affected, "impact_token": sha256(fingerprint.encode()).hexdigest()}
+
+
+@router.get("/lecturers/{lecturer_id}/capabilities/impact")
+def capability_impact(lecturer_id: int, course_id: int = Query(..., gt=0), allowed: bool = Query(False),
+                      confirmed: bool = Query(True), db: Session = Depends(get_db)):
+    require_lecturer(db, lecturer_id)
+    if not db.get(Course, course_id):
+        raise HTTPException(404, "Không tìm thấy môn học.")
+    return _capability_impact(db, lecturer_id, course_id, allowed=allowed, confirmed=confirmed)
+
+
 @router.put("/lecturers/{lecturer_id}/capabilities")
 def capability(lecturer_id: int, payload: CapabilityInput, db: Session = Depends(get_db)):
+    from app.services.resolution_transaction import begin_resolution_mutation
+    begin_resolution_mutation(db)
     require_lecturer(db, lecturer_id)
     if not db.get(Course, payload.course_id):
         raise HTTPException(404, "Không tìm thấy môn học.")
+    actor = payload.actor.strip()
+    if not actor:
+        raise HTTPException(422, "Cần nhập tên người cập nhật môn giảng dạy.")
+    impact = _capability_impact(db, lecturer_id, payload.course_id, allowed=payload.allowed, confirmed=payload.confirmed)
+    if (not payload.allowed or not payload.confirmed) and impact["affected_locked_classes"]:
+        if not payload.confirm_locked_impact or payload.impact_token != impact["impact_token"]:
+            raise HTTPException(409, {
+                "code": "LOCKED_CAPABILITY_IMPACT_REQUIRES_CONFIRMATION",
+                "message": "Có lớp đang khóa bị ảnh hưởng. Hãy xem lại danh sách và xác nhận trước khi lưu; "
+                           "các lớp vẫn được giữ khóa và lần chạy mới có thể bị chặn.", **impact,
+            })
     item = db.scalar(select(LecturerCourseCapability).where(LecturerCourseCapability.lecturer_id == lecturer_id, LecturerCourseCapability.course_id == payload.course_id))
+    before = {"allowed": item.allowed, "confirmed": item.confirmed, "source": item.source} if item else None
     if item is None:
         item = LecturerCourseCapability(lecturer_id=lecturer_id, course_id=payload.course_id)
         db.add(item)
     item.allowed, item.confirmed, item.source = payload.allowed, payload.confirmed, "MANUAL"
+    after = {"allowed": item.allowed, "confirmed": item.confirmed, "source": item.source}
+    if before != after:
+        details = {"lecturer_id": lecturer_id, "course_id": payload.course_id, "before": before,
+                   "after": after, "performed_by": actor, "performed_at": datetime.now(timezone.utc).isoformat(),
+                   "confirmed_locked_impact": payload.confirm_locked_impact,
+                   "affected_locked_classes": impact["affected_locked_classes"]}
+        # The master log remains available even before a semester exists.
+        db.add(LecturerIdentityAudit(source_lecturer_id=lecturer_id, target_lecturer_id=lecturer_id,
+                                    action="CAPABILITY_CHANGE", snapshot=details))
+        semester_ids = set(db.scalars(select(ClassSection.semester_id).where(
+            ClassSection.course_id.in_(_capability_equivalent_course_ids(db, payload.course_id)))))
+        semester_ids.update(db.scalars(select(LecturerSemesterProfile.semester_id).where(
+            LecturerSemesterProfile.lecturer_id == lecturer_id)))
+        for semester_id in semester_ids:
+            db.add(ValidationIssue(semester_id=semester_id, severity="info", code="CAPABILITY_CHANGED",
+                                   message=f"Cập nhật môn giảng dạy (Bởi: {actor}).", details=details,
+                                   resolution_status="RESOLVED"))
     commit(db)
-    return {"saved": True}
+    return {"saved": True, "affected_locked_classes": impact["affected_locked_classes"]}
 
 
 @router.post("/lecturers/{lecturer_id}/merge")
@@ -452,6 +541,12 @@ def review_lecturers(semester_id: int = Query(...), db: Session = Depends(get_db
         "needs_review_count": needs_conf_count + len(seen_unresolved_aliases),
         "blockers_count": blockers,
         "blockers": blocker_messages,
+        "courses": [
+            {"id": course.id, "code": course.code, "name": course.name}
+            for course in db.scalars(select(Course).where(Course.id.in_(
+                select(ClassSection.course_id).where(ClassSection.semester_id == semester_id)
+            )).order_by(Course.name, Course.code))
+        ],
         "items": lecturer_items,
         "lecturers": lecturer_items,
         "unresolved_drafts": unresolved_items,

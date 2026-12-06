@@ -34,7 +34,8 @@ it("explains the missing prerequisite instead of opening the assignment step wit
   render(<SemesterWorkflowApp />);
   await waitFor(() => expect(screen.queryByText(/Đang đồng bộ/)).not.toBeInTheDocument());
 
-  fireEvent.click(screen.getByRole("button", { name: /Bước 5: Phân công/ }));
+  expect(screen.getByRole("button", { name: "Nhập dữ liệu đầu vào" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /Bước 4: Phân công/ }));
   expect(screen.getByText("Chưa thể mở bước này")).toBeInTheDocument();
   expect(screen.getByText(/Chưa có lớp học phần nào/)).toBeInTheDocument();
 
@@ -46,7 +47,7 @@ it("shows step state from data rather than from position in the list", async () 
   render(<SemesterWorkflowApp />);
   await waitFor(() => expect(screen.queryByText(/Đang đồng bộ/)).not.toBeInTheDocument());
   expect(screen.getByRole("button", { name: /Bước 1: Kỳ học — đã hoàn tất/ })).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: /Bước 6: Xuất kết quả — chưa làm/ })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Bước 5: Xuất kết quả — chưa làm/ })).toBeInTheDocument();
 });
 
 it("does not report an error on first run when no semester exists yet", async () => {

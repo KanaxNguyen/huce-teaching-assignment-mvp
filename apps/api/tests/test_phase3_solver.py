@@ -1,8 +1,10 @@
 from datetime import date
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
+from app.api.routes import RunHistoryVisibility, get_optimization_runs, update_run_history_visibility
 from app.db.session import Base, SessionLocal, engine
 from app.models.entities import Assignment, ClassSection, ClassSession, Constraint, Course, Lecturer, LecturerCourseCapability, Seminar, Semester
 from app.optimization.solver import eligible_teachers, solve
@@ -36,6 +38,34 @@ def test_capability_filters_and_partial_unassigned():
         run=solve(db,2,False,s.id)
         assert len(db.scalars(select(Assignment).where(Assignment.run_id==run.id)).all()) == 1
         assert run.summary["unassigned"][0]["reasons"][0]["reason"] in {"TIMETABLE_CONFLICT","NO_ELIGIBLE_LECTURER"}
+
+
+def test_hide_old_run_retains_assignments_and_protects_current_plan():
+    with SessionLocal() as db:
+        semester, course, lecturer, _, _ = setup(db)
+        capability(db, lecturer, course)
+        older = solve(db, 2, False, semester.id)
+        latest = solve(db, 2, False, semester.id)
+        another_semester = Semester(name="Another", department_name="D", start_date=semester.start_date,
+                                    end_date=semester.end_date, head_name="H")
+        db.add(another_semester)
+        db.commit()
+
+        with pytest.raises(HTTPException) as protected:
+            update_run_history_visibility(latest.id, RunHistoryVisibility(hidden=True), semester.id, db)
+        assert protected.value.status_code == 409
+        with pytest.raises(HTTPException) as outside:
+            update_run_history_visibility(older.id, RunHistoryVisibility(hidden=True), another_semester.id, db)
+        assert outside.value.status_code == 404
+
+        update_run_history_visibility(older.id, RunHistoryVisibility(hidden=True), semester.id, db)
+        rows = get_optimization_runs(semester.id, db)
+        assert [(row["id"], row["hidden"], row["can_hide"]) for row in rows] == [
+            (latest.id, False, False), (older.id, True, True),
+        ]
+        assert db.scalar(select(Assignment).where(Assignment.run_id == older.id)).lecturer_id == lecturer.id
+        update_run_history_visibility(older.id, RunHistoryVisibility(hidden=False), semester.id, db)
+        assert not get_optimization_runs(semester.id, db)[1]["hidden"]
 
 
 def test_soft_preference_never_beats_completeness():

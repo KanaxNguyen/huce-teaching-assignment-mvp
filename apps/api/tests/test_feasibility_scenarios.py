@@ -4,7 +4,7 @@ from sqlalchemy import select
 
 from app.db.session import Base, SessionLocal, engine
 from app.main import app
-from app.models.entities import Assignment, ClassSection, Constraint, Course, ValidationIssue
+from app.models.entities import Assignment, ClassSection, Constraint, Course, OptimizationRun, ValidationIssue
 from app.optimization.solver import solve
 from app.services.feasibility import precheck
 from app.services.resolution_scenarios import apply_scenario, build_scenarios
@@ -66,7 +66,7 @@ def test_rule_bending_scenarios_need_named_approver_and_never_double_book():
         assert consent["level"] == 2 and consent["options"][0]["lecturer_id"] == a.id
         with pytest.raises(ValueError):
             apply_scenario(db, s.id, items[0].id, {"scenario": "consent", "lecturer_id": a.id, "reason": "đồng ý"})
-        apply_scenario(db, s.id, items[0].id, {"scenario": "consent", "lecturer_id": a.id, "reason": "GV đồng ý qua email", "approver": "TBM X"})
+        apply_scenario(db, s.id, items[0].id, {"scenario": "consent", "lecturer_id": a.id, "reason": "GV đồng ý qua email", "approver": "TBM X", "lecturer_consent": True})
         audit = db.scalar(select(ValidationIssue).where(ValidationIssue.code == "MANUAL_LOCK_OVERRIDE"))
         assert "TBM X" in audit.message and db.get(ClassSection, items[0].id).assignment_source == "MANUAL_OVERRIDE"
         # A lecturer who is not in the chosen scenario cannot be pushed through it.
@@ -114,3 +114,65 @@ def test_approved_exception_is_honoured_by_precheck_and_solver():
         run = solve(db, 5, False, s.id)
         assert run.status in {"optimal", "feasible"}
         assert db.scalar(select(Assignment).where(Assignment.run_id == run.id)).lecturer_id == b.id
+
+
+def test_approved_capability_exception_can_run_when_no_regular_candidate_exists():
+    with SessionLocal() as db:
+        semester, _, _, lecturer, classes = setup(db, 1)
+        apply_scenario(db, semester.id, classes[0].id, {
+            "scenario": "capability", "lecturer_id": lecturer.id,
+            "reason": "Đã kiểm tra chuyên môn", "approver": "Trưởng bộ môn",
+        })
+        run = solve(db, 5, False, semester.id)
+        assert run.status in {"optimal", "feasible"}
+        assert db.scalar(select(Assignment).where(Assignment.run_id == run.id)).lecturer_id == lecturer.id
+
+
+def test_swap_rolls_back_all_changes_when_saving_the_plan_fails(monkeypatch):
+    with SessionLocal() as db:
+        semester, course, a, b, classes = setup(db, 2)
+        target_course = Course(code="TARGET", name="Target course")
+        db.add(target_course)
+        db.flush()
+        classes[1].course_id = target_course.id
+        capability(db, a, course)
+        capability(db, b, course)
+        capability(db, a, target_course)
+        classes[0].assigned_lecturer_id = a.id
+        db.commit()
+        semester_id = semester.id
+        first, target = [item.id for item in classes]
+        assigned = a.id
+
+        def fail_save(*args):
+            raise RuntimeError("simulated failure before commit")
+
+        monkeypatch.setattr("app.services.resolution_scenarios.save_manual_version", fail_save)
+        with pytest.raises(RuntimeError, match="simulated failure"):
+            apply_scenario(db, semester_id, target, {"scenario": "swap", "lecturer_id": assigned})
+
+        assert db.get(ClassSection, first).assigned_lecturer_id == assigned
+        assert db.get(ClassSection, target).assigned_lecturer_id is None
+        assert db.scalar(select(OptimizationRun)) is None
+
+
+def test_capability_approval_does_not_waive_a_later_availability_rule():
+    with SessionLocal() as db:
+        semester, course, available, lecturer, classes = setup(db, 1)
+        capability(db, available, course)
+        target = classes[0]
+        apply_scenario(db, semester.id, target.id, {
+            "scenario": "capability", "lecturer_id": lecturer.id,
+            "reason": "Đã kiểm tra chuyên môn", "approver": "Trưởng bộ môn",
+        })
+        meeting = target.sessions[0]
+        db.add(Constraint(semester_id=semester.id, name="Bận mới", constraint_type="UNAVAILABLE",
+                          hardness="hard", weight=1, lecturer_id=lecturer.id,
+                          target={"weekday": meeting.weekday, "periods": [meeting.start_period]},
+                          active=True, confirmed=True))
+        db.commit()
+
+        assert any(item["code"] == "LOCKED_ASSIGNMENT_INVALID" for item in precheck(db, semester.id)["items"])
+        run = solve(db, 5, False, semester.id)
+        assert run.status == "blocked" and run.summary["code"] == "LOCKED_ASSIGNMENT_INVALID"
+        assert db.get(ClassSection, target.id).assigned_lecturer_id == lecturer.id

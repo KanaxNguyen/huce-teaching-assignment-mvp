@@ -367,7 +367,7 @@ export function AppleCalendarView({
         <div className={styles.toolbarHeading}>
           <span className={styles.toolbarEyebrow}>
             <CalendarDays size={13} />
-            Thời khóa biểu Apple Calendar
+            Thời khóa biểu tuần
           </span>
           <h3 className={styles.toolbarTitle}>
             Lịch học theo ca & giảng viên

@@ -10,7 +10,7 @@ from app.api.routes import apply_preference_drafts
 from app.db.session import Base, SessionLocal, engine
 from app.main import app
 from app.models.entities import Constraint, ImportBatch, Lecturer, NormalizedPreferenceDraft, Semester
-from app.parsers.preferences import detect_preference_format, parse_preference_workbook
+from app.parsers.preferences import V2_PREFERENCE_HEADERS, detect_preference_format, parse_preference_workbook
 from app.schemas.api import PreferenceDraftApply
 from app.services.importer import _clear_imported_data
 
@@ -56,6 +56,26 @@ def test_structured_period_range_is_inclusive_and_invalid_rows_require_review(tm
     assert result.drafts[0].target["periods"] == [4, 5, 6]
     assert result.drafts[0].hardness == "soft" and result.drafts[0].weight == 1
     assert result.drafts[1].constraint_type == "RAW_NOTE" and result.drafts[1].needs_review
+
+
+def test_legacy_structured_hard_availability_imports_for_review(tmp_path):
+    path = tmp_path / "legacy-structured.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.append(V2_PREFERENCE_HEADERS)
+    sheet.append(["GV1", "A", "TEACHING_TIME", "UNAVAILABLE", "T4", 1, 3, None, None, "HARD", 100, None, "Bận cứng", "ACTIVE"])
+    sheet.append(["GV1", "A", "DATE_RANGE", "UNAVAILABLE", "ALL_WEEK", None, None,
+                  date(2026, 10, 12), date(2026, 10, 23), "HARD", 100, None, "Công tác cả ngày", "ACTIVE"])
+    sheet.append(["GV1", "A", "TEACHING_TIME", "PREFERRED_PERIOD", "T4", 1, 3, None, None, "SOFT", 8, None, "Ưu tiên", "ACTIVE"])
+    book.save(path)
+
+    period, date_range, uncertain = parse_preference_workbook(path).drafts
+    assert (period.context_type, period.status, period.weight) == ("TEACHING", "DRAFT", 1)
+    assert period.target["periods"] == [1, 2, 3]
+    assert (date_range.status, date_range.day_scope) == ("DRAFT", "ALL_DAYS")
+    assert date_range.target["periods"] == list(range(1, 16))
+    assert date_range.target["start_date"] == "2026-10-12"
+    assert uncertain.needs_review and uncertain.constraint_type == "RAW_NOTE"
 
 
 def test_structured_context_and_rule_mismatch_requires_review(tmp_path):

@@ -50,7 +50,7 @@ def test_e2e02_override_cannot_double_book_a_locked_lecturer():
         apply_manual_assignment(db, s.id, items[0].id, a.id, True)
         apply_manual_assignment(db, s.id, items[1].id, b.id, True)
         with pytest.raises(ValueError, match="OVERRIDE_NOT_ALLOWED"):
-            override_lock_assignment(db, s.id, items[1].id, a.id, "Trưởng bộ môn đồng ý")
+            override_lock_assignment(db, s.id, items[1].id, a.id, "Trưởng bộ môn đồng ý", user="Trưởng bộ môn")
         db.rollback()
         assert db.get(type(items[1]), items[1].id).assigned_lecturer_id == b.id
         assert solve(db, 2, False, s.id).status in {"optimal", "feasible"}
@@ -61,7 +61,7 @@ def test_e2e03_override_onto_forbidden_lecturer_keeps_the_model_feasible():
         s, c, a, b, items = setup(db, 1); capability(db, a, c)
         db.add(Constraint(semester_id=s.id, name="cấm", constraint_type="FORBIDDEN_ASSIGNMENT", hardness="hard",
                           weight=1, lecturer_id=b.id, target={"class_id": items[0].id}, confirmed=True)); db.commit()
-        result = override_lock_assignment(db, s.id, items[0].id, b.id, "Đặc cách có duyệt")
+        result = override_lock_assignment(db, s.id, items[0].id, b.id, "Đặc cách có duyệt", user="Trưởng bộ môn")
         assert "FORBIDDEN_ASSIGNMENT" in result["bypassed_rules"]
         blocking = {i["code"] for i in precheck(db, s.id)["items"] if i["severity"] == "blocking"}
         assert not blocking & {"LOCKED_ASSIGNMENT_INVALID", "LOCKED_ASSIGNMENT_CONFLICT"}

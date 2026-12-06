@@ -121,6 +121,45 @@ def validate_schedule(db: Session, semester_id: int, run_id: int) -> dict:
 
     errors: list[dict] = []
     warnings: list[dict] = []
+    validated_exceptions: dict[tuple[int, int], frozenset[str]] = {}
+
+    # A saved exception belongs to the current locked class/lecturer pair.
+    # Validate its fingerprints against live sources and rules again at export.
+    scoped_assignments = [
+        item for item in assignments
+        if item.locked and item.class_section.locked_assignment
+        and item.class_section.assignment_source == "MANUAL_OVERRIDE"
+        and item.class_section.assigned_lecturer_id == item.lecturer_id
+    ]
+    if scoped_assignments:
+        from app.services.assignment_state import approved_override_rules
+        from app.services.manual_assignment import assignment_check_context, check_assignment_change
+
+        context = assignment_check_context(db, semester_id, run=run)
+        grants = approved_override_rules(db, semester_id, context=context) if (
+            semester and run.source_revision == semester.source_revision
+            and run.schedule_source_id == semester.active_schedule_source_id
+            and run.preference_source_id == semester.active_preference_source_id
+        ) else {}
+        exportable_reasons = {
+            "COURSE_CAPABILITY_MISSING", "LECTURER_DEPARTMENT_MISMATCH",
+            "HARD_AVAILABILITY_CONFLICT", "HARD_PREFERENCE_CONFLICT",
+        }
+        for item in scoped_assignments:
+            pair = (item.class_id, item.lecturer_id)
+            current_codes = set(check_assignment_change(db, semester_id, *pair, context=context)["blocking_reasons"])
+            approved = frozenset(current_codes & grants.get(pair, frozenset()) & exportable_reasons)
+            validated_exceptions[pair] = approved
+            if approved:
+                warnings.append({
+                    "code": "APPROVED_ASSIGNMENT_EXCEPTION",
+                    "class_id": item.class_id,
+                    "lecturer_id": item.lecturer_id,
+                    "approved_reasons": sorted(approved),
+                    "message": f"Lớp {item.class_section.class_code} có ngoại lệ phân công đã được phê duyệt.",
+                })
+            for code in sorted(current_codes - approved - {"COURSE_CAPABILITY_MISSING"}):
+                errors.append({"code": code, "class_id": item.class_id, "lecturer_id": item.lecturer_id})
 
     # Check capability violations
     for item in assignments:
@@ -134,7 +173,9 @@ def validate_schedule(db: Session, semester_id: int, run_id: int) -> dict:
                 "message": f"Giảng viên {item.lecturer_id} bị cấm giảng dạy học phần {item.class_section.course_id}",
             })
             errors.append({"code": "FORBIDDEN_CAPABILITY", "class_id": item.class_id})
-        elif key not in allowed_caps:
+        elif key not in allowed_caps and "COURSE_CAPABILITY_MISSING" not in validated_exceptions.get(
+            (item.class_id, item.lecturer_id), ()
+        ):
             errors.append({
                 "code": "ASSIGNMENT_WITHOUT_VALID_CAPABILITY",
                 "class_id": item.class_id,
@@ -212,15 +253,23 @@ def validate_schedule(db: Session, semester_id: int, run_id: int) -> dict:
                     })
 
         elif kind in {"UNAVAILABLE", "BUSY_EVENT", "AVOID_PERIOD", "AVOID_DAYS"} and c.hardness == "hard" and lec_id:
+            is_seminar = c.constraint_type.casefold() in {"seminar", "seminar_commitment"} or (
+                kind == "BUSY_EVENT" and target.get("context_type") == "SEMINAR")
             for a in assigned_by_lecturer.get(lec_id, []):
-                for session in a.class_section.sessions:
-                    if _slot_match(session, target, semester):
-                        errors.append({
-                            "code": "AVAILABILITY_VIOLATION",
-                            "class_id": a.class_id,
-                            "lecturer_id": lec_id,
-                            "message": f"GV {lec_id} bận cứng tại khung giờ lớp {a.class_id}",
-                        })
+                if not is_seminar and "HARD_AVAILABILITY_CONFLICT" in validated_exceptions.get((a.class_id, lec_id), ()):
+                    continue
+                matches = (
+                    any(session.weekday in (target.get("weekdays") or []) for session in a.class_section.sessions)
+                    if kind == "AVOID_DAYS" else
+                    any(_slot_match(session, target, semester) for session in a.class_section.sessions)
+                )
+                if matches:
+                    errors.append({
+                        "code": "AVAILABILITY_VIOLATION",
+                        "class_id": a.class_id,
+                        "lecturer_id": lec_id,
+                        "message": f"GV {lec_id} bận cứng tại khung giờ lớp {a.class_id}",
+                    })
 
         elif kind == "MAX_CLASSES" and c.hardness == "hard" and lec_id:
             max_c = target.get("max", float("inf"))

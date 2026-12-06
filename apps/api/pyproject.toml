@@ -18,7 +18,8 @@ dependencies = [
   "openpyxl>=3.1,<4",
   "xlrd>=2.0,<3",
   "ortools>=9.12,<10",
-  "boto3>=1.40,<2"
+  "boto3>=1.40,<2",
+  "vercel-blob>=0.5,<0.6"
 ]
 
 [project.optional-dependencies]

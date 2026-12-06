@@ -563,6 +563,21 @@ def _parse_structured(book) -> PreferenceParseResult:
             context = context.upper()
             hardness = clean_text(values[9]).upper()
             status = (clean_text(values[13]) or "DRAFT").upper()
+            # Older structured workbooks mark explicit hard unavailability as
+            # ACTIVE with weight 100. Import it as a draft for human approval.
+            legacy_unavailable = (
+                kind.upper() == "UNAVAILABLE" and hardness == "HARD" and status == "ACTIVE"
+                and context in {"TEACHING_TIME", "DATE_RANGE"}
+            )
+            all_day_range = (
+                legacy_unavailable and context == "DATE_RANGE" and scope.upper() == "ALL_WEEK"
+                and values[7] not in (None, "") and values[8] not in (None, "")
+                and values[5] in (None, "") and values[6] in (None, "")
+            )
+            if legacy_unavailable:
+                context, status = "TEACHING", "DRAFT"
+            if all_day_range:
+                scope = "ALL_DAYS"
             if not code:
                 raise ValueError("Thiếu Mã GV; cần resolve identity trước khi xác nhận.")
             if kind.upper() not in CONSTRAINT_TYPES:
@@ -577,14 +592,20 @@ def _parse_structured(book) -> PreferenceParseResult:
                 raise ValueError(f"Trạng thái không hợp lệ: {status}")
             start = int(values[5]) if values[5] not in (None, "") else None
             end = int(values[6]) if values[6] not in (None, "") else None
+            if all_day_range:
+                start, end = 1, 15
             if (start is None) != (end is None) or (start is not None and not 1 <= start <= end <= 15):
                 raise ValueError("Khoảng tiết phải có đủ bắt đầu/kết thúc và nằm trong 1–15.")
             periods = list(range(start, end + 1)) if start is not None and end is not None else []
             weight = _as_number(values[10], default=0.8)
+            if legacy_unavailable and weight == 100:
+                weight = 1.0
             if weight is None or not 0 <= weight <= 1:
                 raise ValueError("Trọng số phải nằm trong 0–1.")
             numeric = _as_number(values[11])
             start_date, end_date = _as_date(values[7]), _as_date(values[8])
+            if all_day_range and not (start_date and end_date):
+                raise ValueError("Khoảng nghỉ cả ngày cần đủ ngày bắt đầu và kết thúc.")
             if start_date and end_date and end_date < start_date:
                 raise ValueError("Ngày kết thúc phải không trước ngày bắt đầu.")
             raw = clean_text(values[12])
@@ -612,6 +633,8 @@ def _parse_structured(book) -> PreferenceParseResult:
             if end_date: parsed_target["end_date"] = end_date.isoformat()
             parsed_target['_provenance']={field:{'origin':'SOURCE_EXPLICIT' if values[index] not in (None,'') else 'DEFAULT' if field=='weight' else 'UNKNOWN','sheet':sheet.title,'row':row}
                 for field,index in {'lecturer_id':0,'context_type':2,'constraint_type':3,'day_scope':4,'periods':5,'start_date':7,'end_date':8,'hardness':9,'weight':10,'numeric_value':11}.items()}
+            if all_day_range:
+                parsed_target["_provenance"]["periods"]["origin"] = "SOURCE_EXPLICIT"
             result.drafts.append(ParsedPreference(
                 lecturer_alias=name or code, canonical_name=name or code, weekday=None,
                 constraint_type=kind.upper(), target=parsed_target, raw_text=raw,

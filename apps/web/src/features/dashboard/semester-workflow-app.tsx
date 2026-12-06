@@ -29,7 +29,6 @@ import {
   Search,
   Settings2,
   ShieldCheck,
-  Sparkles,
   Table,
   Trash2,
   UploadCloud,
@@ -49,6 +48,8 @@ import type {
   LecturerImportResult,
   LecturerReviewItem,
   LecturerReviewResponse,
+  CapabilityImpact,
+  ScenarioMergePreview,
   MergeCandidate,
   PreferenceDraft,
   Problem,
@@ -59,6 +60,7 @@ import type {
   Seminar,
   Semester,
   SourceState,
+  SourceRole,
   TemplateDetection,
   CandidateAnalysisItem,
   UnassignedDiagnosticItem,
@@ -73,13 +75,12 @@ import { RunMetricsPanel } from "./run-metrics-panel";
 import { AppleCalendarView } from "./apple-calendar-view";
 import { AssignmentBoard, PrecheckPanel, ScenarioDialog } from "./resolution-tools";
 
-type View = "semester" | "template" | "inputs" | "preferences" | "workspace" | "publish";
+type View = "home" | "semester" | "template" | "inputs" | "preferences" | "workspace" | "publish";
 
-const steps: { id: View; label: string; hint: string; icon: typeof CalendarRange }[] = [
+const steps: { id: Exclude<View, "home" | "template">; label: string; hint: string; icon: typeof CalendarRange }[] = [
   { id: "semester", label: "Kỳ học", hint: "Thông tin chung", icon: CalendarRange },
-  { id: "template", label: "Mẫu đầu ra", hint: "Học dữ liệu & cấu trúc", icon: Columns3 },
   { id: "inputs", label: "Dữ liệu đầu vào", hint: "Hai file bắt buộc", icon: UploadCloud },
-  { id: "preferences", label: "Duyệt nguyện vọng", hint: "Human in the loop", icon: FileCheck2 },
+  { id: "preferences", label: "Duyệt nguyện vọng", hint: "Kiểm tra nội dung từ Excel", icon: FileCheck2 },
   { id: "workspace", label: "Phân công", hint: "Tối ưu & rà soát", icon: LayoutDashboard },
   { id: "publish", label: "Xuất kết quả", hint: "Chốt phiên bản", icon: Download },
 ];
@@ -144,7 +145,7 @@ function writeStaleReasons(semesterId: number, reasons: string[]) {
 }
 
 function isPendingDraft(item: PreferenceDraft) {
-  return item.status === "DRAFT" || item.status === "NEEDS_REVIEW" || item.needs_review;
+  return item.status === "DRAFT" || item.status === "NEEDS_REVIEW";
 }
 
 function isUnappliedDraft(item: PreferenceDraft) {
@@ -154,7 +155,7 @@ function isUnappliedDraft(item: PreferenceDraft) {
 type ExecuteOptions = { stale?: string; clearsStale?: boolean };
 
 export function SemesterWorkflowApp() {
-  const [view, setView] = useState<View>("semester");
+  const [view, setView] = useState<View>("home");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [metrics, setMetrics] = useState(emptyMetrics);
   const [semesters, setSemesters] = useState<Semester[]>([]);
@@ -172,6 +173,12 @@ export function SemesterWorkflowApp() {
   const [capReadiness, setCapReadiness] = useState<CapabilityReadiness | null>(null);
   const [staleReasons, setStaleReasons] = useState<string[]>([]);
   const [requestedTab, setRequestedTab] = useState<WorkspaceTab | null>(null);
+  const [requestedClassId, setRequestedClassId] = useState<number | null>(null);
+  const reviewWorkspace = (tab: WorkspaceTab, classId: number | null = null) => {
+    setRequestedTab(tab);
+    setRequestedClassId(classId);
+    setView("workspace");
+  };
 
   const loadRevision = useRef(0);
   const mutationPending = useRef(false);
@@ -216,7 +223,6 @@ export function SemesterWorkflowApp() {
   }, [loadAll]);
 
   const activeSemester = semesters.find((item) => item.is_active) ?? semesters[0] ?? null;
-  const currentStep = steps.findIndex((item) => item.id === view);
   const activeSemesterId = activeSemester?.id ?? null;
 
   useEffect(() => {
@@ -245,9 +251,8 @@ export function SemesterWorkflowApp() {
   const criticalProblems = problems.filter((item) => item.severity === "critical").length;
   const finalReady = hasClasses && metrics.unassigned_classes === 0 && criticalProblems === 0 && ["optimal", "feasible"].includes(metrics.optimization_status) && !resultStale;
 
-  const stepInfo: Record<View, { state: StepState; note?: string }> = {
+  const stepInfo: Record<Exclude<View, "home" | "template">, { state: StepState; note?: string }> = {
     semester: { state: activeSemester ? "done" : "todo" },
-    template: template?.ready ? { state: "done" } : { state: "todo", note: "Tùy chọn — có thể bỏ qua" },
     inputs: !hasClasses
       ? { state: "todo" }
       : capReadiness && !capReadiness.ready
@@ -269,11 +274,33 @@ export function SemesterWorkflowApp() {
         : metrics.unassigned_classes > 0
           ? { state: "warn", note: `${metrics.unassigned_classes} lớp chưa phân công` }
           : { state: "done" },
-    publish: finalReady ? { state: "done" } : hasRun ? { state: "warn", note: "Chưa đủ điều kiện xuất Final" } : { state: "todo" },
+    publish: finalReady ? { state: "done" } : hasRun ? { state: "warn", note: "Chưa đủ điều kiện xuất chính thức" } : { state: "todo" },
   };
 
+  const unassignedClass = classes.find((item) => item.lecturer_id == null && !item.lecturer);
+  const firstBlockingProblem = problems.find((item) => item.severity === "critical" && item.entity_type === "class_section" && classes.some((row) => row.id === Number(item.entity_id)));
+
+  const resolveExport = () => {
+    if (resultStale || !hasRun) return reviewWorkspace("overview");
+    if (criticalProblems > 0) return reviewWorkspace("problems", firstBlockingProblem ? Number(firstBlockingProblem.entity_id) : null);
+    if (metrics.unassigned_classes > 0) return reviewWorkspace("unassigned", metrics.unassigned_classes === 1 ? unassignedClass?.id : null);
+    return reviewWorkspace("overview");
+  };
+
+  const nextTask = !activeSemester
+    ? { label: "Tạo hoặc chọn kỳ học", go: () => setView("semester") }
+    : !hasClasses
+      ? { label: "Nhập dữ liệu đầu vào", go: () => setView("inputs") }
+      : resultStale || criticalProblems > 0 || (hasRun && metrics.unassigned_classes > 0)
+        ? { label: resultStale ? "Xem dữ liệu đã thay đổi" : criticalProblems > 0 ? "Xử lý vấn đề chặn xuất" : `Xử lý ${metrics.unassigned_classes} lớp chưa phân`, go: resolveExport }
+        : pendingDrafts || unappliedDrafts
+          ? { label: pendingDrafts ? `Duyệt ${pendingDrafts} nguyện vọng` : `Đưa ${unappliedDrafts} nguyện vọng vào phân công`, go: () => setView("preferences") }
+          : finalReady
+            ? { label: "Xuất kết quả", go: () => setView("publish") }
+            : { label: "Mở phân công", go: () => reviewWorkspace("overview") };
+
   const gate: StepGate | null = (() => {
-    if (!activeSemester && view !== "semester") return { message: "Chưa có kỳ học đang hoạt động. Hãy tạo hoặc chọn kỳ học trước.", goTo: "semester", label: "Về bước Kỳ học" };
+    if (!activeSemester && view !== "semester" && view !== "home") return { message: "Chưa có kỳ học đang hoạt động. Hãy tạo hoặc chọn kỳ học trước.", goTo: "semester", label: "Về bước Kỳ học" };
     if ((view === "preferences" || view === "workspace" || view === "publish") && !hasClasses) {
       return { message: "Chưa có lớp học phần nào trong kỳ này. Hãy lưu và kích hoạt nguồn Lịch học ở bước Dữ liệu đầu vào.", goTo: "inputs", label: "Về bước Dữ liệu đầu vào" };
     }
@@ -298,6 +325,7 @@ export function SemesterWorkflowApp() {
       const detailed = typeof outcome === "string";
       setNotice(detailed ? outcome : success);
       window.setTimeout(() => setNotice(null), detailed ? 12000 : 3600);
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Thao tác chưa hoàn tất.");
     } finally {
@@ -310,7 +338,9 @@ export function SemesterWorkflowApp() {
     <div className={styles.appShell}>
       <aside className={`${styles.sidebar} ${drawerOpen ? styles.drawerOpen : ""}`}>
         <div className={styles.brandRow}>
-          <HuceWordmark />
+          <button type="button" className={styles.homeButton} aria-label="Về trang làm việc" onClick={() => { setView("home"); setDrawerOpen(false); }}>
+            <HuceWordmark />
+          </button>
           <button type="button" className={styles.mobileClose} aria-label="Đóng menu" onClick={() => setDrawerOpen(false)}>
             <X size={19} />
           </button>
@@ -340,13 +370,6 @@ export function SemesterWorkflowApp() {
             );
           })}
         </nav>
-        <div className={styles.semesterSummary}>
-          <span className={styles.liveDot} />
-          <span>
-            <small>Kỳ đang làm việc</small>
-            <strong>{activeSemester?.name ?? "Chưa tạo kỳ học"}</strong>
-          </span>
-        </div>
       </aside>
 
       {drawerOpen ? <button type="button" className={styles.scrim} aria-label="Đóng menu" onClick={() => setDrawerOpen(false)} /> : null}
@@ -355,13 +378,12 @@ export function SemesterWorkflowApp() {
         <header className={styles.topbar}>
           <div className={styles.topbarTitle}>
             <button type="button" className={styles.menuButton} aria-label="Mở menu" onClick={() => setDrawerOpen(true)}><Menu size={20} /></button>
-            <div><span>HUCE · BỘ MÔN TOÁN HỌC</span><h1>{steps[currentStep]?.label}</h1></div>
+            <div><span>Kỳ đang làm việc</span><strong>{activeSemester?.name ?? "Chưa chọn kỳ học"}</strong></div>
           </div>
           <div className={styles.topbarActions}>
             <button type="button" className={styles.iconButton} aria-label="Làm mới dữ liệu" onClick={() => void loadAll()}>
               <RefreshCw size={17} className={loading ? styles.spin : ""} />
             </button>
-            <span className={styles.adminIdentity}><span>PT</span><span><small>Trưởng bộ môn</small><strong>{activeSemester?.head_name ?? "Quản trị viên"}</strong></span></span>
           </div>
         </header>
 
@@ -370,6 +392,16 @@ export function SemesterWorkflowApp() {
           {error ? <div className={styles.errorBanner} role="alert"><AlertCircle size={18} /><span>{error}</span><button type="button" onClick={() => setError(null)} aria-label="Đóng cảnh báo"><X size={16} /></button></div> : null}
           {loading ? <div className={styles.loading}><LoaderCircle size={22} className={styles.spin} />Đang đồng bộ không gian làm việc…</div> : null}
 
+          {showView("home") ? (
+            <section className={styles.overviewHome} aria-labelledby="work-title">
+              <h1 id="work-title">{activeSemester?.name ?? "Lập lịch giảng dạy"}</h1>
+              <p>{!hasClasses ? "Bắt đầu bằng thời khóa biểu và nguyện vọng của kỳ học." : `${metrics.classes - metrics.unassigned_classes}/${metrics.classes} lớp đã có giảng viên${criticalProblems ? ` · ${criticalProblems} vấn đề chặn xuất` : ""}.`}</p>
+              <div className={styles.homeActions}>
+                <button type="button" className={styles.primaryButton} onClick={nextTask.go}>{nextTask.label}<ArrowRight size={16} /></button>
+                {activeSemester ? <button type="button" className={styles.secondaryButton} onClick={() => setView("semester")}>Đổi hoặc tạo kỳ học</button> : null}
+              </div>
+            </section>
+          ) : null}
           {showView("semester") ? (
             <SemesterView
               key={activeSemester?.id ?? "none"}
@@ -379,7 +411,7 @@ export function SemesterWorkflowApp() {
               onSelect={(id) => execute("semester-switch", () => api.activateSemester(id), "Đã chuyển kỳ học.")}
               onUpdate={(payload) => activeSemester ? execute("semester-update", () => api.updateSemester(activeSemester.id, payload), "Đã cập nhật kỳ học.") : undefined}
               onCreate={(payload) => execute("semester", () => api.createSemester(payload), "Đã tạo kỳ học và đặt làm kỳ đang hoạt động.")}
-              onNext={() => setView("template")}
+              onNext={() => setView("inputs")}
             />
           ) : null}
           {showView("template") ? (
@@ -390,7 +422,7 @@ export function SemesterWorkflowApp() {
               busy={busy}
               onDetect={(file) => execute("template", async () => setTemplate(await api.detectTemplate(file, activeSemester?.id)), "Đã nhận diện cấu trúc mẫu đầu ra.")}
               onSave={(value) => execute("mapping", () => api.updateTemplate(value.profile_id, value.mappings, value.missing_fields), "Đã lưu ánh xạ cột cho kỳ học này.")}
-              onNext={() => setView("inputs")}
+              onNext={() => setView("publish")}
             />
           ) : null}
           {showView("inputs") ? (
@@ -401,7 +433,11 @@ export function SemesterWorkflowApp() {
               semesterId={activeSemester?.id ?? null}
               activeSemester={activeSemester}
               capReadiness={capReadiness}
-              onUpload={(schedule, preference) => execute("inputs", () => api.uploadPair(schedule, preference, activeSemester?.id), "Đã lưu hai nguồn ứng viên. Hãy đối chiếu và kích hoạt từng nguồn.")}
+              onUpload={(file, role) => execute("inputs", () => {
+                if (!activeSemester) throw new Error("Hãy chọn kỳ học trước khi tải file.");
+                return api.uploadSource(file, role, activeSemester.id);
+              }, "Đã lưu file. Hãy đối chiếu rồi kích hoạt nguồn.")}
+              onUploadPair={(schedule, preference) => execute("inputs", () => api.uploadPair(schedule, preference, activeSemester?.id), "Đã lưu hai file. Hãy đối chiếu rồi kích hoạt từng nguồn.")}
               onLockAssigned={() => execute("lock-assigned", async () => {
                 const result = await api.lockAssigned(activeSemester?.id ?? 0);
                 if (!result.skipped.length) return `Đã khóa ${result.locked} phân công.`;
@@ -411,7 +447,10 @@ export function SemesterWorkflowApp() {
               }, "Đã khóa các phân công hợp lệ.")}
               onNext={() => setView("preferences")}
               // Quiet reload keeps this step mounted, so the source panel can show its lock result.
-              onReload={() => loadAll(true)}
+              onReload={(staleReason) => {
+                if (staleReason) markStale(staleReason);
+                return loadAll(true);
+              }}
             />
           ) : null}
           {showView("preferences") ? (
@@ -422,9 +461,9 @@ export function SemesterWorkflowApp() {
               semesterId={activeSemester?.id ?? null}
               busy={busy}
               onSave={(item, payload) => execute(`draft-${item.id}`, () => api.updatePreferenceDraft(item.id, payload, activeSemester?.id ?? 0), "Đã lưu quyết định duyệt.")}
-              onConfirmHigh={() => execute("confirm-high", () => api.confirmHighPreferenceDrafts(activeSemester?.id ?? 0), "Đã xác nhận các rule HIGH có identity rõ ràng.")}
+              onConfirmHigh={() => execute("confirm-high", async () => { const result = await api.confirmHighPreferenceDrafts(activeSemester?.id ?? 0); return `Đã xác nhận ${result.confirmed} nguyện vọng. Hãy đưa các mục chờ áp dụng vào phân công.`; }, "Đã xác nhận nguyện vọng.")}
               onApply={(ids) => execute("apply-drafts", () => api.applyPreferenceDrafts(ids, activeSemester?.id ?? 0), "Đã áp dụng các nguyện vọng đã xác nhận.", { stale: "đã áp dụng thêm nguyện vọng" })}
-              onCreate={(payload) => execute("new-preference", () => api.createPreferenceDraft(payload, activeSemester?.id ?? 0), "Đã thêm bản nháp nguyện vọng để duyệt.")}
+              onCreate={async (payload) => { await execute("new-preference", () => api.createPreferenceDraft(payload, activeSemester?.id ?? 0), "Đã thêm bản nháp nguyện vọng để duyệt."); }}
               onOpenSeminar={() => { setRequestedTab("seminars"); setView("workspace"); }}
               onNext={() => setView("workspace")}
             />
@@ -441,7 +480,8 @@ export function SemesterWorkflowApp() {
               semesterId={activeSemester?.id ?? null}
               busy={busy}
               requestedTab={requestedTab}
-              onRequestedTabConsumed={() => setRequestedTab(null)}
+              requestedClassId={requestedClassId}
+              onRequestedTabConsumed={() => { setRequestedTab(null); setRequestedClassId(null); }}
               capReadiness={capReadiness}
               resultStale={resultStale}
               staleReasons={staleReasons}
@@ -454,9 +494,8 @@ export function SemesterWorkflowApp() {
               onUpdateConstraint={(item, payload) => execute(`constraint-${item.id}`, () => api.updateConstraint(item.id, payload, activeSemester?.id), "Đã cập nhật ràng buộc. Hãy chạy lại phân công để áp dụng.", { stale: "đã đổi ràng buộc" })}
               onDeleteConstraint={(item) => execute(`delete-${item.id}`, () => api.deleteConstraint(item.id, activeSemester?.id), "Đã xóa ràng buộc. Hãy chạy lại phân công để áp dụng.", { stale: "đã đổi ràng buộc" })}
               onManual={(classId, lecturerId, lock, allowOverride = false, overrideReason = "") => execute(`assignment-${classId}`, () => api.assign(classId, lecturerId, lock, activeSemester?.id ?? 0, allowOverride, overrideReason), lock ? "Đã phân công và khóa lớp học phần." : "Đã cập nhật phân công thủ công.")}
-              onOverrideLock={(classId, lecturerId, reason, lock) => execute(`override-${classId}`, () => api.overrideLock(classId, lecturerId, reason, lock, activeSemester?.id ?? 0), "Đã mở khóa và ghi đè phân công thủ công có kiểm toán.")}
               onUnlock={(classId) => execute(`unlock-${classId}`, () => api.unlock(classId, activeSemester?.id ?? 0), "Đã mở khóa phân công.")}
-              onMergeClasses={(classIds) => execute("merge-classes", () => api.mergeClasses(classIds, activeSemester?.id ?? 0), "Đã ghép các lớp học phần. Hãy chạy lại phân công để áp dụng.", { stale: "đã ghép lớp học phần" })}
+              onMergeClasses={(classIds, preview) => execute("merge-classes", () => api.mergeClasses(classIds, activeSemester?.id ?? 0, undefined, preview), "Đã ghép các lớp học phần. Hãy chạy lại phân công để áp dụng.", { stale: "đã ghép lớp học phần" })}
               onUnmergeClasses={(classIds, mergedGroupId) => execute("unmerge-classes", () => api.unmergeClasses(classIds, activeSemester?.id ?? 0, mergedGroupId), "Đã hủy ghép lớp học phần. Hãy chạy lại phân công để áp dụng.", { stale: "đã hủy ghép lớp học phần" })}
               onNext={() => setView("publish")}
               onSwitchView={(v) => setView(v)}
@@ -469,15 +508,15 @@ export function SemesterWorkflowApp() {
               <button type="button" className={styles.primaryButton} onClick={() => setView(gate.goTo)}>{gate.label}<ArrowRight size={16} /></button>
             </div>
           ) : null}
-          {showView("publish") ? <PublishView metrics={metrics} problems={problems} semesterId={activeSemester?.id} resultStale={resultStale} staleReasons={staleReasons} onSwitchView={(v) => setView(v)} /> : null}
+          {showView("publish") ? <PublishView metrics={metrics} problems={problems} semesterId={activeSemester?.id} resultStale={resultStale} staleReasons={staleReasons} onResolve={resolveExport} onConfigureTemplate={() => setView("template")} /> : null}
         </div>
       </main>
     </div>
   );
 }
 
-function PageHeading({ eyebrow, title, text, action }: { eyebrow: string; title: string; text: string; action?: React.ReactNode }) {
-  return <header className={styles.pageHeading}><div><span>{eyebrow}</span><h2>{title}</h2><p>{text}</p></div>{action ?? null}</header>;
+function PageHeading({ title, text, action }: { eyebrow?: string; title: string; text: string; action?: React.ReactNode }) {
+  return <header className={styles.pageHeading}><div><h1>{title}</h1><p>{text}</p></div>{action ?? null}</header>;
 }
 
 function SemesterView({ activeSemester, semesters, busy, onSelect, onUpdate, onCreate, onNext }: {
@@ -528,7 +567,7 @@ function TemplateView({ activeSemester, template, setTemplate, busy, onDetect, o
   setTemplate: React.Dispatch<React.SetStateAction<TemplateDetection | null>>;
   busy: string | null;
   onDetect: (file: File) => void;
-  onSave: (template: TemplateDetection) => void;
+  onSave: (template: TemplateDetection) => Promise<boolean | undefined>;
   onNext: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -639,13 +678,13 @@ function TemplateView({ activeSemester, template, setTemplate, busy, onDetect, o
             {busy === "mapping" ? <LoaderCircle size={15} className={styles.spin} /> : null}
             Lưu ánh xạ
           </button>
-          <button type="button" className={styles.primaryButton} disabled={!template.ready} onClick={() => { onSave(template); onNext(); }}>
+          <button type="button" className={styles.primaryButton} disabled={!template.ready} onClick={async () => { if (await onSave(template)) onNext(); }}>
             Dùng mẫu này
             <ArrowRight size={16} />
           </button>
         </div>
       </div>
-    </div> : <div className={styles.emptyPanel}><Columns3 size={24} /><strong>Hệ thống sẽ tự tìm dòng tiêu đề và đối chiếu tên cột</strong><span>Các trường chưa chắc chắn sẽ được đánh dấu để bạn chọn lại, không tự động điền sai.</span><button type="button" className={styles.secondaryButton} disabled={!activeSemester} onClick={onNext}>Bỏ qua, sang bước nhập dữ liệu<ArrowRight size={16} /></button></div>}
+    </div> : <div className={styles.emptyPanel}><Columns3 size={24} /><strong>Hệ thống sẽ tự tìm dòng tiêu đề và đối chiếu tên cột</strong><span>Các trường chưa chắc chắn sẽ được đánh dấu để bạn chọn lại, không tự động điền sai.</span><button type="button" className={styles.secondaryButton} disabled={!activeSemester} onClick={onNext}>Quay lại xuất kết quả<ArrowRight size={16} /></button></div>}
   </section>;
 }
 
@@ -656,7 +695,7 @@ export function LecturerHitlSection({
   sourcesActive,
 }: {
   semesterId: number | null;
-  onReload?: () => void;
+  onReload?: (staleReason?: string) => void;
   onNext: () => void;
   sourcesActive: boolean;
 }) {
@@ -671,6 +710,14 @@ export function LecturerHitlSection({
   // Modals
   const [addOpen, setAddOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<LecturerReviewItem | null>(null);
+  const [capabilityLecturer, setCapabilityLecturer] = useState<number | null>(null);
+  const [capabilityCourse, setCapabilityCourse] = useState("");
+  const [capabilityAllowed, setCapabilityAllowed] = useState(true);
+  const [capabilityActor, setCapabilityActor] = useState("");
+  const [capabilityImpact, setCapabilityImpact] = useState<CapabilityImpact | null>(null);
+  const [capabilityImpactLoading, setCapabilityImpactLoading] = useState(false);
+  const [capabilityImpactConfirmed, setCapabilityImpactConfirmed] = useState(false);
+  const [capabilityImpactNotice, setCapabilityImpactNotice] = useState<string | null>(null);
   const [mergeSource, setMergeSource] = useState<LecturerReviewItem | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState<string>("");
 
@@ -854,6 +901,55 @@ export function LecturerHitlSection({
     }
   };
 
+  useEffect(() => {
+    setCapabilityImpact(null);
+    setCapabilityImpactConfirmed(false);
+    if (!capabilityLecturer || !capabilityCourse || capabilityAllowed) {
+      setCapabilityImpactLoading(false);
+      return;
+    }
+    let current = true;
+    setCapabilityImpactLoading(true);
+    api.capabilityImpact(capabilityLecturer, Number(capabilityCourse))
+      .then((impact) => { if (current) setCapabilityImpact(impact); })
+      .catch((err: unknown) => { if (current) setError(err instanceof Error ? err.message : "Không kiểm tra được lớp đang khóa bị ảnh hưởng."); })
+      .finally(() => { if (current) setCapabilityImpactLoading(false); });
+    return () => { current = false; };
+  }, [capabilityLecturer, capabilityCourse, capabilityAllowed]);
+
+  const canSaveCapability = Boolean(capabilityCourse && capabilityActor.trim() && !actionBusy && !capabilityImpactLoading
+    && (capabilityAllowed || (capabilityImpact && (!capabilityImpact.affected_locked_classes.length || capabilityImpactConfirmed))));
+  const saveCapability = async (lecturerId: number) => {
+    if (!canSaveCapability) return;
+    setActionBusy(`capability-${lecturerId}`);
+    setError(null);
+    setSuccessMsg(null);
+    setCapabilityImpactNotice(null);
+    try {
+      await api.saveLecturerCapability(lecturerId, Number(capabilityCourse), capabilityAllowed, {
+        actor: capabilityActor.trim(), impact_token: capabilityImpact?.impact_token,
+        confirm_locked_impact: capabilityImpactConfirmed,
+      });
+      if (!capabilityAllowed && capabilityImpact?.affected_locked_classes.length) {
+        setCapabilityImpactNotice(`Đã cập nhật hồ sơ. ${capabilityImpact.affected_locked_classes.length} lớp bị ảnh hưởng vẫn giữ khóa; cần rà soát/mở khóa hoặc đổi giảng viên trước khi chạy lại.`);
+      }
+      setSuccessMsg("Đã lưu môn giảng dạy.");
+      setCapabilityLecturer(null);
+      await fetchReview();
+      onReload?.("đã cập nhật môn giảng dạy");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không lưu được môn giảng dạy.");
+      if (!capabilityAllowed) {
+        setCapabilityImpactConfirmed(false);
+        setCapabilityImpact(null);
+        try { setCapabilityImpact(await api.capabilityImpact(lecturerId, Number(capabilityCourse))); }
+        catch { /* The error remains visible; save stays blocked without a fresh impact preview. */ }
+      }
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   const filteredItems = useMemo(() => {
     if (!data?.items) return [];
     return data.items.filter((item) => {
@@ -891,6 +987,7 @@ export function LecturerHitlSection({
 
       {error ? <div className={styles.blockerAlert}><AlertTriangle size={16} /><span>{error}</span><button type="button" onClick={() => setError(null)} style={{ marginLeft: "auto", background: "none", border: 0, cursor: "pointer" }}><X size={14} /></button></div> : null}
       {successMsg ? <div className={styles.cleanLog} style={{ minHeight: "auto", padding: "8px 14px", borderRadius: "8px" }}><CheckCircle2 size={16} /><span>{successMsg}</span><button type="button" onClick={() => setSuccessMsg(null)} style={{ marginLeft: "auto", background: "none", border: 0, cursor: "pointer" }}><X size={14} /></button></div> : null}
+      {capabilityImpactNotice ? <p role="status">{capabilityImpactNotice}</p> : null}
 
       <div className={styles.hitlSummaryStrip}>
         <span>Tổng giảng viên: <strong>{data?.total_lecturers ?? 0}</strong></span>
@@ -950,7 +1047,7 @@ export function LecturerHitlSection({
               <th>Danh xưng / Alias</th>
               <th>Trạng thái</th>
               <th>Tham gia</th>
-              <th>Năng lực</th>
+              <th>Môn giảng dạy</th>
               <th style={{ textAlign: "right" }}>Thao tác</th>
             </tr>
           </thead>
@@ -1012,13 +1109,55 @@ export function LecturerHitlSection({
                     />
                   </td>
                   <td>
+                    <button type="button" className={styles.secondaryButton} disabled={!!actionBusy} aria-expanded={capabilityLecturer === item.id} onClick={() => {
+                      setCapabilityLecturer(capabilityLecturer === item.id ? null : item.id);
+                      setCapabilityCourse("");
+                      setCapabilityAllowed(true);
+                    }}>Nhập môn giảng dạy</button>
+                    {capabilityLecturer === item.id ? (
+                      <form onSubmit={(event) => { event.preventDefault(); void saveCapability(item.id); }}>
+                        <small>Thiết lập lưu vào hồ sơ giảng viên và dùng cho các kỳ có môn này.</small>
+                        <div className={styles.field}>
+                          <label htmlFor={`capability-course-${item.id}`}>Môn học</label>
+                          <select id={`capability-course-${item.id}`} required value={capabilityCourse} disabled={!!actionBusy} onChange={(event) => {
+                            const courseId = event.target.value;
+                            setCapabilityCourse(courseId);
+                            setCapabilityAllowed(item.capabilities?.find((cap) => cap.course_id === Number(courseId))?.allowed ?? true);
+                          }}>
+                            <option value="">{data?.courses?.length ? "Chọn môn học" : "Cần nhập thời khóa biểu trước"}</option>
+                            {data?.courses?.map((course) => <option key={course.id} value={course.id}>{course.name} ({course.code})</option>)}
+                          </select>
+                        </div>
+                        <div className={styles.field}>
+                          <label htmlFor={`capability-actor-${item.id}`}>Người cập nhật</label>
+                          <input id={`capability-actor-${item.id}`} required maxLength={200} value={capabilityActor} disabled={!!actionBusy} onChange={(event) => setCapabilityActor(event.target.value)} />
+                          <small>Tên do người thao tác nhập để ghi nhật ký thay đổi.</small>
+                        </div>
+                        <div className={styles.field}>
+                          <label htmlFor={`capability-status-${item.id}`}>Trạng thái</label>
+                          <select id={`capability-status-${item.id}`} value={capabilityAllowed ? "allow" : "deny"} disabled={!!actionBusy} onChange={(event) => setCapabilityAllowed(event.target.value === "allow")}>
+                            <option value="allow">Được dạy</option>
+                            <option value="deny">Không được dạy</option>
+                          </select>
+                        </div>
+                        {!capabilityAllowed ? <div role="status">
+                          {capabilityImpactLoading ? <p>Đang kiểm tra các lớp khóa bị ảnh hưởng…</p> : capabilityImpact?.affected_locked_classes.length ? <>
+                            <strong>Các lớp khóa bị ảnh hưởng:</strong>
+                            <ul>{capabilityImpact.affected_locked_classes.map((affected) => <li key={affected.id}>{affected.class_code} · {affected.course_code} · {affected.semester_name}</li>)}</ul>
+                            <p>Các lớp vẫn giữ nguyên khóa. Lần chạy mới sẽ bị chặn nếu giảng viên không còn hợp lệ; cần mở khóa hoặc đổi giảng viên cho các lớp này.</p>
+                            <label><input type="checkbox" checked={capabilityImpactConfirmed} disabled={!!actionBusy} onChange={(event) => setCapabilityImpactConfirmed(event.target.checked)} />Tôi đã rà soát các lớp khóa bị ảnh hưởng và xác nhận lưu thay đổi</label>
+                          </> : capabilityImpact ? <p>Không có lớp đang khóa bị ảnh hưởng.</p> : <p>Cần kiểm tra ảnh hưởng trước khi lưu trạng thái Không được dạy.</p>}
+                        </div> : null}
+                        <button type="submit" className={styles.primaryButton} disabled={!canSaveCapability}>Lưu môn</button>
+                      </form>
+                    ) : null}
                     <details>
                       <summary>{item.courses_can_teach.length} môn được dạy</summary>
                       {item.capabilities?.length ? <ul>
                         {item.capabilities.map((capability) => <li key={capability.course_id}>
                           {capability.course_name} ({capability.course_code}) · {capability.allowed && capability.confirmed ? "Được dạy" : !capability.allowed ? "Không được dạy" : "Chưa xác nhận"} · {capability.source ?? "Không rõ nguồn"}
                         </li>)}
-                      </ul> : <small>Chưa có capability môn học.</small>}
+                      </ul> : <small>Chưa ghi nhận môn giảng dạy.</small>}
                     </details>
                   </td>
                   <td style={{ textAlign: "right" }}>
@@ -1364,6 +1503,7 @@ function InputView({
   activeSemester,
   capReadiness,
   onUpload,
+  onUploadPair,
   onLockAssigned,
   onNext,
   onReload,
@@ -1373,10 +1513,11 @@ function InputView({
   semesterId: number | null;
   activeSemester: Semester | null;
   capReadiness: CapabilityReadiness | null;
-  onUpload: (schedule: File, preference: File) => void;
+  onUpload: (file: File, role: SourceRole) => Promise<boolean | undefined>;
+  onUploadPair: (schedule: File, preference: File) => Promise<boolean | undefined>;
   onLockAssigned: () => void;
   onNext: () => void;
-  onReload?: () => void;
+  onReload?: (staleReason?: string) => void;
 }) {
   const scheduleRef = useRef<HTMLInputElement>(null);
   const preferenceRef = useRef<HTMLInputElement>(null);
@@ -1390,11 +1531,11 @@ function InputView({
       <PageHeading
         eyebrow={`BƯỚC 03${activeSemester ? ` · ${activeSemester.name.toUpperCase()}` : ""}`}
         title="Nhập dữ liệu học kỳ"
-        text="Tải hai file, kích hoạt nguồn dữ liệu, kiểm tra năng lực giảng dạy và chuẩn hóa giảng viên trước khi duyệt nguyện vọng."
+        text="Chọn file, đối chiếu thay đổi rồi kích hoạt. Có thể cập nhật từng nguồn riêng."
       />
       <InputChecklist sourceState={sourceState} metrics={metrics} capReadiness={capReadiness} />
-      <details className={styles.uploadFold} open={!sourcesActive}>
-        <summary>{sourcesActive ? "Tải file mới hoặc thay nguồn dữ liệu" : "Tải hai file đầu vào"}</summary>
+      <details className={styles.uploadFold} open={!sourcesActive || Boolean(schedule || preference)}>
+        <summary>{sourcesActive ? "Tải file mới hoặc thay nguồn dữ liệu" : "Chọn file đầu vào"}</summary>
       <div className={styles.dualUpload}>
         <UploadCard
           number="01"
@@ -1403,6 +1544,7 @@ function InputView({
           file={schedule}
           inputRef={scheduleRef}
           onChange={setSchedule}
+          action={<button type="button" className={styles.secondaryButton} disabled={!schedule || !!busy} onClick={async () => { if (schedule && await onUpload(schedule, "CURRENT_SCHEDULE")) setSchedule(null); }}>Tải lịch học lên</button>}
         />
         <UploadCard
           number="02"
@@ -1411,27 +1553,18 @@ function InputView({
           file={preference}
           inputRef={preferenceRef}
           onChange={setPreference}
+          action={<button type="button" className={styles.secondaryButton} disabled={!preference || !!busy} onClick={async () => { if (preference && await onUpload(preference, "PREFERENCE")) setPreference(null); }}>Tải nguyện vọng lên</button>}
         />
       </div>
       <div className={styles.importBar}>
-        <span>
-          {schedule && preference
-            ? "Sau khi tải lên, bấm “Đối chiếu” ở mục Nguồn đang hoạt động bên dưới để xem thay đổi và kích hoạt."
-            : "Chọn đủ hai file (lịch học và nguyện vọng) rồi bấm Tải lên."}
-        </span>
-        <div>
-          <button
-            type="button"
-            className={styles.primaryButton}
-            disabled={!schedule || !preference || busy === "inputs"}
-            onClick={() => (schedule && preference ? onUpload(schedule, preference) : undefined)}
-          >
-            {busy === "inputs" ? <LoaderCircle size={17} className={styles.spin} /> : <Sparkles size={17} />}
-            Tải lên hai file
-          </button>
-        </div>
+        <p className={styles.sourceSteps}>Chọn file → Tải lên → Đối chiếu → Kích hoạt</p>
+        {schedule && preference ? <button type="button" className={styles.primaryButton} disabled={!!busy} onClick={async () => {
+          if (await onUploadPair(schedule, preference)) { setSchedule(null); setPreference(null); }
+        }}>Tải lên hai file</button> : null}
       </div>
       </details>
+      {semesterId ? <SourceAuthorityPanel semesterId={semesterId} refreshKey={busy} onChanged={onReload} onStateChanged={setSourceState} primaryUploadsAvailable /> : null}
+      {metrics.classes ? <h2 className={styles.dataSummaryTitle}>{sourceState?.active_schedule_source_id ? "Dữ liệu đang dùng trong kỳ" : "Dữ liệu đã lưu trong kỳ, chưa xác minh file nguồn"}</h2> : null}
       {metrics.classes ? (
         <div className={styles.summaryStrip}>
           <span>
@@ -1472,7 +1605,6 @@ function InputView({
         );
       })()}
 
-      {semesterId ? <SourceAuthorityPanel semesterId={semesterId} refreshKey={busy} onChanged={onReload} onStateChanged={setSourceState} /> : null}
 
       {semesterId && metrics.classes ? (
         <CapabilityReadinessCard semesterId={semesterId} capReadiness={capReadiness} onChanged={() => onReload?.()} />
@@ -1522,6 +1654,7 @@ function UploadCard({
   file,
   inputRef,
   onChange,
+  action,
 }: {
   number: string;
   title: string;
@@ -1529,6 +1662,7 @@ function UploadCard({
   file: File | null;
   inputRef: React.RefObject<HTMLInputElement | null>;
   onChange: (file: File | null) => void;
+  action: React.ReactNode;
 }) {
   return (
     <div
@@ -1567,19 +1701,14 @@ function UploadCard({
             <X size={16} />
           </button>
         ) : (
-          <button type="button" onClick={() => inputRef.current?.click()}>
+          <button type="button" onClick={() => { if (inputRef.current) { inputRef.current.value = ""; inputRef.current.click(); } }}>
             Chọn file
           </button>
         )}
       </div>
+      {action}
     </div>
   );
-}
-
-function getPreferenceSortRank(item: PreferenceDraft): number {
-  if (item.status === "REJECTED" || item.status === "INTERPRETED") return 2;
-  if (item.status === "CONFIRMED") return 1;
-  return 0; // Actionable (DRAFT, NEEDS_REVIEW, needs_review=true)
 }
 
 export function PreferenceReview({
@@ -1605,63 +1734,37 @@ export function PreferenceReview({
   onOpenSeminar?: () => void;
   onNext: () => void;
 }) {
-  const [tab, setTab] = useState<"ALL" | "REVIEW" | "CONFIRMED" | "REJECTED" | "BY_LECTURER">("ALL");
-  const [filter, setFilter] = useState<"ALL" | "HIGH" | "REVIEW" | "CONFIRMED" | "REJECTED">("ALL");
+  const [tab, setTab] = useState<"ALL" | "REVIEW" | "CONFIRMED" | "REJECTED">("REVIEW");
   const [selectedLecturerId, setSelectedLecturerId] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
   const [rejectingDraft, setRejectingDraft] = useState<PreferenceDraft | null>(null);
   const [rejectReason, setRejectReason] = useState("");
 
-  const pending = drafts.filter(
-    (item) => item.status === "DRAFT" || item.status === "NEEDS_REVIEW" || item.needs_review
-  );
+  const pending = drafts.filter(isPendingDraft);
   const confirmedDrafts = drafts.filter((item) => item.status === "CONFIRMED");
   const rejectedDrafts = drafts.filter((item) => item.status === "REJECTED");
-  const applicable = drafts.filter(
-    (item) =>
-      item.status === "CONFIRMED" &&
-      !item.needs_review &&
-      item.is_confirmable === true &&
-      !item.applied_constraint_id &&
-      !item.applied_seminar_id
-  );
+  const applicable = drafts.filter(isUnappliedDraft);
+  const highConfidenceCount = drafts.filter((item) => item.confidence === "HIGH" && !item.needs_review && item.is_confirmable === true && item.status !== "CONFIRMED" && item.status !== "REJECTED").length;
 
-  const visible = useMemo(() => {
-    let list: PreferenceDraft[];
-    if (tab === "REVIEW") {
-      list = drafts.filter(
-        (item) => item.status === "DRAFT" || item.status === "NEEDS_REVIEW" || item.needs_review
-      );
-    } else if (tab === "CONFIRMED") {
-      list = drafts.filter((item) => item.status === "CONFIRMED");
-    } else if (tab === "REJECTED") {
-      list = drafts.filter((item) => item.status === "REJECTED");
-    } else if (tab === "BY_LECTURER") {
-      list =
-        selectedLecturerId === null
-          ? [...drafts]
-          : drafts.filter((item) => item.lecturer_id === selectedLecturerId);
-      // Sort under lecturer: Actionable -> Confirmed -> Rejected
-      list.sort((a, b) => getPreferenceSortRank(a) - getPreferenceSortRank(b));
-      return list;
-    } else {
-      list = drafts.filter(
-        (item) =>
-          filter === "ALL" ||
-          (filter === "REVIEW"
-            ? item.needs_review
-            : filter === item.confidence || filter === item.status)
-      );
-    }
-    return list;
-  }, [drafts, tab, filter, selectedLecturerId]);
+  const visible = tab === "REVIEW" ? pending : tab === "CONFIRMED" ? confirmedDrafts : tab === "REJECTED" ? rejectedDrafts : [
+    ...pending, ...confirmedDrafts, ...drafts.filter((item) => item.status === "INTERPRETED" && !isPendingDraft(item)), ...rejectedDrafts,
+  ];
+  const groups = new Map<string, { name: string; drafts: PreferenceDraft[] }>();
+  for (const item of visible) {
+    if (selectedLecturerId !== null && item.lecturer_id !== selectedLecturerId) continue;
+    const name = item.lecturer ?? item.lecturer_alias ?? "Chưa xác định giảng viên";
+    const key = item.lecturer_id == null ? name : String(item.lecturer_id);
+    const group = groups.get(key) ?? { name, drafts: [] };
+    group.drafts.push(item);
+    groups.set(key, group);
+  }
 
   return (
     <section className={styles.viewEnter}>
       <PageHeading
         eyebrow="BƯỚC 04"
         title="Duyệt nguyện vọng đã chuẩn hóa"
-        text="Parser chỉ tạo bản nháp. Chỉ quy tắc được trưởng bộ môn xác nhận và áp dụng mới đi vào solver. Các bản nháp bị từ chối có thể khôi phục bất cứ lúc nào."
+        text="So sánh nội dung gốc với cách hệ thống hiểu. Xác nhận từng mục, sau đó đưa các nguyện vọng đã xác nhận vào phân công."
         action={
           <div className={styles.reviewActions}>
             <span className={pending.length ? styles.reviewBadge : styles.readyBadge}>
@@ -1710,49 +1813,22 @@ export function PreferenceReview({
           >
             Đã từ chối ({rejectedDrafts.length})
           </button>
-          <button
-            type="button"
-            className={tab === "BY_LECTURER" ? styles.contextActive : ""}
-            onClick={() => setTab("BY_LECTURER")}
-          >
-            Theo giảng viên
-          </button>
         </div>
-        <div>
-          {tab === "BY_LECTURER" ? (
-            <select
-              aria-label="Chọn giảng viên"
-              value={selectedLecturerId ?? ""}
-              onChange={(event) => setSelectedLecturerId(event.target.value ? Number(event.target.value) : null)}
-            >
+        <div className={styles.preferenceFilters}>
+          <label className={styles.field}>
+            <span>Lọc theo giảng viên</span>
+            <select value={selectedLecturerId ?? ""} onChange={(event) => setSelectedLecturerId(event.target.value ? Number(event.target.value) : null)}>
               <option value="">Tất cả giảng viên</option>
-              {lecturers.map((lec) => (
-                <option key={lec.id} value={lec.id}>
-                  {lec.code ? `${lec.code} · ` : ""}
-                  {lec.name}
-                </option>
-              ))}
+              {lecturers.map((lecturer) => <option key={lecturer.id} value={lecturer.id}>{lecturer.name}{lecturer.code ? ` · ${lecturer.code}` : ""}</option>)}
             </select>
-          ) : tab === "ALL" ? (
-            <select
-              aria-label="Lọc bản nháp"
-              value={filter}
-              onChange={(event) => setFilter(event.target.value as typeof filter)}
-            >
-              <option value="ALL">Mọi trạng thái</option>
-              <option value="HIGH">Độ tin cậy cao</option>
-              <option value="REVIEW">Cần rà soát</option>
-              <option value="CONFIRMED">Đã xác nhận</option>
-              <option value="REJECTED">Đã từ chối</option>
-            </select>
-          ) : null}
+          </label>
           <button
             type="button"
             className={styles.secondaryButton}
-            disabled={!semesterId || !!busy}
+            disabled={!semesterId || !!busy || highConfidenceCount === 0}
             onClick={onConfirmHigh}
           >
-            Xác nhận tất cả HIGH
+            Xác nhận {highConfidenceCount} mục tin cậy cao trong kỳ
           </button>
           <button
             type="button"
@@ -1760,10 +1836,11 @@ export function PreferenceReview({
             disabled={!applicable.length || !!busy}
             onClick={() => onApply(applicable.map((item) => item.id))}
           >
-            Áp dụng đã xác nhận ({applicable.length})
+            Đưa {applicable.length} nguyện vọng vào phân công
           </button>
         </div>
       </div>
+      <p className={styles.reviewQueue} role="status">{applicable.length} nguyện vọng đã xác nhận, đang chờ đưa vào phân công.</p>
       {adding ? (
         <ManualDraftComposer
           lecturers={lecturers}
@@ -1774,8 +1851,10 @@ export function PreferenceReview({
         />
       ) : null}
       <div className={styles.preferenceList}>
-        {visible.length ? (
-          visible.map((item) => (
+        {groups.size ? (
+          Array.from(groups, ([key, group]) => <section key={key} className={styles.lecturerReviewGroup}>
+            <h2>{group.name}</h2>
+            {group.drafts.map((item) => (
             <DraftPreferenceRow
               key={`${item.id}-${item.status}-${item.lecturer_id}`}
               item={item}
@@ -1788,12 +1867,13 @@ export function PreferenceReview({
                 setRejectingDraft(draft);
               }}
             />
-          ))
+            ))}
+          </section>)
         ) : (
           <div className={styles.emptyPanel}>
             <FileCheck2 size={24} />
             <strong>Không có bản nháp trong bộ lọc</strong>
-            <span>Upload file nguyện vọng hoặc đổi bộ lọc.</span>
+            <span>Chọn trạng thái khác hoặc đổi bộ lọc giảng viên.</span>
           </div>
         )}
       </div>
@@ -1866,7 +1946,7 @@ export function PreferenceReview({
       <div className={styles.stickyContinue}>
         <span>
           {pending.length || applicable.length
-            ? `Còn ${pending.length} bản nháp chưa duyệt và ${applicable.length} bản đã xác nhận nhưng chưa áp dụng — các mục này chưa vào solver.`
+            ? `Còn ${pending.length} bản nháp chưa duyệt và ${applicable.length} bản đã xác nhận nhưng chưa áp dụng — các mục này chưa dùng để phân công.`
             : "RAW_NOTE và các bản nháp bị từ chối sẽ không bao giờ được đưa vào solver."}
         </span>
         <button type="button" className={styles.primaryButton} disabled={!drafts.length} onClick={onNext}>
@@ -2087,12 +2167,10 @@ function DraftPreferenceRow({
           {isRejected ? <span className={styles.rejectedBadge}>Đã từ chối</span> : null}
           {item.status === "NEEDS_REVIEW" ? <span className={styles.reviewBadge}>Cần rà soát</span> : null}
         </div>
-        <small className={styles.draftSummary}>{summary}</small>
-        <p>{item.raw_text || "Không có câu gốc"}</p>
-        <small className={styles.normalizedRule}>
-          {item.source_sheet}!{item.source_cell}
-          {item.review_reason ? ` · ${item.review_reason}` : ""}
-        </small>
+        <dl className={styles.preferenceComparison}>
+          <div><dt>Nội dung gốc</dt><dd><p>{item.raw_text || "Không có câu gốc"}</p><small className={styles.normalizedRule}>{item.source_sheet}!{item.source_cell}</small></dd></div>
+          <div><dt>Hệ thống hiểu</dt><dd>{summary}{item.review_reason ? <small className={styles.normalizedRule}>{item.review_reason.replace(/\b(ASSIGNMENT|WORKLOAD|TEACHING|SEMINAR)\b/g, (code) => ({ ASSIGNMENT: "phân công", WORKLOAD: "tải giảng dạy", TEACHING: "lịch dạy", SEMINAR: "seminar" })[code] ?? code)}</small> : null}</dd></div>
+        </dl>
         {isRejected && item.rejected_reason ? (
           <div className={styles.rejectionReasonBox}>
             <strong>Lý do từ chối:</strong> {item.rejected_reason}
@@ -2105,7 +2183,7 @@ function DraftPreferenceRow({
         <label className={styles.field}>
           <span>Giảng viên</span>
           <select value={lecturerId} onChange={(event) => setLecturerId(event.target.value)}>
-            <option value="">Cần resolve…</option>
+            <option value="">Chọn giảng viên</option>
             {lecturers.map((lecturer) => (
               <option key={lecturer.id} value={lecturer.id}>
                 {lecturer.code ? `${lecturer.code} · ` : ""}
@@ -2406,10 +2484,10 @@ function WorkloadConstraintComposer({ lecturers, busy, onCreate }: { lecturers: 
 
 function CourseAssignmentConstraintComposer({ lecturers, classes, busy, onCreate }: { lecturers: Lecturer[]; classes: ClassItem[]; busy: boolean; onCreate: (payload: Record<string, unknown>) => void }) {
   const [lecturerId, setLecturerId] = useState(""); const [courseId, setCourseId] = useState(""); const courses = Array.from(new Map(classes.map((item) => [item.course_code, item])).values());
-  return <div className={styles.flatPanel}><span className={styles.eyebrow}>COURSE ASSIGNMENT RULE</span><strong>Không cho một giảng viên dạy toàn bộ các TeachingGroup của một môn.</strong><div className={styles.composerGrid}><label className={styles.field}><span>Giảng viên</span><select value={lecturerId} onChange={(event) => setLecturerId(event.target.value)}><option value="">Chọn giảng viên…</option>{lecturers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className={styles.field}><span>Môn học</span><select value={courseId} onChange={(event) => setCourseId(event.target.value)}><option value="">Chọn môn…</option>{courses.map((item) => <option key={item.course_code} value={item.course_code}>{item.course_code} · {item.course_name}</option>)}</select></label></div><button type="button" className={styles.secondaryButton} disabled={!lecturerId || !courseId || busy} onClick={() => { const course = courses.find((item) => item.course_code === courseId); if (course) onCreate({ name: `Không phân ${course.course_code}`, lecturer_id: Number(lecturerId), constraint_type: "FORBIDDEN_ASSIGNMENT", hardness: "hard", weight: 0, target: { course_id: course.id }, confirmed: true }); }}>Không được dạy môn này</button></div>;
+  return <div className={styles.flatPanel}><span className={styles.eyebrow}>COURSE ASSIGNMENT RULE</span><strong>Không cho một giảng viên dạy toàn bộ các TeachingGroup của một môn.</strong><div className={styles.composerGrid}><label className={styles.field}><span>Giảng viên</span><select value={lecturerId} onChange={(event) => setLecturerId(event.target.value)}><option value="">Chọn giảng viên…</option>{lecturers.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label><label className={styles.field}><span>Môn học</span><select value={courseId} onChange={(event) => setCourseId(event.target.value)}><option value="">Chọn môn…</option>{courses.map((item) => <option key={item.course_code} value={item.course_code}>{item.course_code} · {item.course_name}</option>)}</select></label></div><button type="button" className={styles.secondaryButton} disabled={!lecturerId || !courseId || busy} onClick={() => { const course = courses.find((item) => item.course_code === courseId); if (course) onCreate({ name: `Không phân ${course.course_code}`, lecturer_id: Number(lecturerId), constraint_type: "FORBIDDEN_ASSIGNMENT", hardness: "hard", weight: 0, target: { course_id: course.course_id }, confirmed: true }); }}>Không được dạy môn này</button></div>;
 }
 
-type WorkspaceTab = "overview" | "unassigned" | "board" | "readiness" | "workload" | "assignments" | "calendar" | "constraints" | "seminars" | "merges" | "problems" | "runs" | "export";
+type WorkspaceTab = "overview" | "unassigned" | "board" | "readiness" | "workload" | "assignments" | "calendar" | "constraints" | "seminars" | "merges" | "problems" | "runs";
 
 const workspaceItems: Array<{ id: WorkspaceTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: "overview", label: "Tổng quan", icon: LayoutDashboard },
@@ -2424,11 +2502,29 @@ const workspaceItems: Array<{ id: WorkspaceTab; label: string; icon: typeof Layo
   { id: "problems", label: "Vấn đề", icon: AlertCircle },
   { id: "readiness", label: "Kiểm tra dữ liệu", icon: ShieldCheck },
   { id: "runs", label: "Lịch sử chạy", icon: RefreshCw },
-  { id: "export", label: "Xuất file", icon: Download },
 ];
 
+const mainWorkspaceTabs = new Set<WorkspaceTab>(["overview", "unassigned", "assignments", "calendar"]);
+
+const problemSeverityLabels = {
+  all: "Tất cả", critical: "Chặn xuất", warning: "Cần xem", info: "Thông tin",
+};
+
+const runStatusLabels: Record<string, string> = {
+  not_run: "Chưa chạy phân công", optimal: "Tối ưu", feasible: "Có phương án hợp lệ",
+  blocked: "Bị chặn", infeasible: "Không tìm được phương án hợp lệ", failed: "Chạy thất bại",
+};
+
+const problemLabels: Record<string, string> = {
+  PARTIAL_MERGE_CANDIDATE: "Hai lớp trùng một phần lịch",
+  PREFERENCE_DRAFT_REVIEW_REQUIRED: "Nguyện vọng cần duyệt",
+  COURSE_CAPABILITY_MISSING: "Thiếu năng lực giảng dạy",
+  ASSIGNMENT_WITHOUT_VALID_CAPABILITY: "Phân công thiếu năng lực hợp lệ",
+  SOURCE_CHANGED_REVIEW_REQUIRED: "Cần kiểm tra sau khi đổi nguồn",
+};
+
 const statusLabels: Record<string, string> = { Locked: "Đã khóa", Manual: "Thủ công", Assigned: "Đã phân", Unassigned: "Chưa phân" };
-const sourceLabels: Record<string, string> = { IMPORT: "Từ file", IMPORTED: "Từ file", SOLVER: "Solver", MANUAL: "Thủ công", MANUAL_OVERRIDE: "Ghi đè" };
+const sourceLabels: Record<string, string> = { IMPORT: "Từ file", IMPORTED: "Từ file", SOLVER: "Tự động", MANUAL: "Thủ công", MANUAL_OVERRIDE: "Ghi đè" };
 type AssignmentFilter = "all" | "unassigned" | "assigned" | "locked";
 
 function AssignmentsTable({ classes, selectedId, onInspect }: { classes: ClassItem[]; selectedId: number | null; onInspect: (item: ClassItem) => void }) {
@@ -2499,6 +2595,7 @@ function UnassignedWorkflowPanel({
   items,
   loading,
   onInspectClass,
+  onOpenOptions,
   onSwitchTab,
   onRefresh,
   onUpdateStatus,
@@ -2508,6 +2605,7 @@ function UnassignedWorkflowPanel({
   items: UnassignedDiagnosticItem[];
   loading: boolean;
   onInspectClass: (item: ClassItem) => void;
+  onOpenOptions: (classId: number) => void;
   onSwitchTab: (tab: WorkspaceTab) => void;
   onRefresh: () => void;
   onUpdateStatus: (classId: number, status: string, notes?: string) => Promise<void>;
@@ -2517,34 +2615,21 @@ function UnassignedWorkflowPanel({
   const [filterStatus, setFilterStatus] = useState<string>("ALL");
   const [search, setSearch] = useState<string>("");
 
-  const filtered = items.filter((item) => {
-    if (filterCause !== "ALL" && item.root_cause !== filterCause) return false;
-    if (filterStatus !== "ALL" && item.resolution_status !== filterStatus) return false;
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      const match =
-        item.class_code.toLowerCase().includes(q) ||
-        item.course_name.toLowerCase().includes(q) ||
-        item.course_code.toLowerCase().includes(q);
-      if (!match) return false;
+  const query = search.trim().toLowerCase();
+  const filtered = items.filter((item) =>
+    (filterCause === "ALL" || item.root_cause === filterCause)
+    && (filterStatus === "ALL" || item.resolution_status === filterStatus)
+    && (!query || [item.class_code, item.course_name, item.course_code].some((value) => value.toLowerCase().includes(query)))
+  );
+  const bottlenecks = new Map<string, NonNullable<UnassignedDiagnosticItem["bottleneck_details"]>>();
+  if (filtered.length > 1) {
+    for (const item of filtered) {
+      const detail = item.bottleneck_details;
+      if (!detail) continue;
+      const key = `${detail.weekday}-${detail.period_range}`;
+      if (!bottlenecks.has(key)) bottlenecks.set(key, detail);
     }
-    return true;
-  });
-
-  const bottlenecks = useMemo(() => {
-    const list: NonNullable<UnassignedDiagnosticItem["bottleneck_details"]>[] = [];
-    const seen = new Set<string>();
-    items.forEach((item) => {
-      if (item.bottleneck_details) {
-        const key = `${item.bottleneck_details.weekday}-${item.bottleneck_details.period_range}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          list.push(item.bottleneck_details);
-        }
-      }
-    });
-    return list;
-  }, [items]);
+  }
 
   const rootCauseBadgeClass = (severity: string) => {
     if (severity === "critical") return styles.badgeCritical;
@@ -2553,215 +2638,146 @@ function UnassignedWorkflowPanel({
   };
 
   return (
-    <div className={styles.unassignedShell}>
+    <section className={styles.unassignedShell} aria-label="Danh sách lớp chưa phân">
       <div className={styles.unassignedFilterBar}>
-        <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <Search size={15} color="var(--color-text-muted)" />
-            <input
-              type="text"
-              placeholder="Tìm theo mã lớp, môn..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{
-                padding: "5px 9px",
-                fontSize: "0.78rem",
-                borderRadius: "6px",
-                border: "1px solid var(--color-border)",
-                width: "180px",
-              }}
-            />
-          </div>
-
-          <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.78rem" }}>
-            <span>Nguyên nhân:</span>
-            <select
-              value={filterCause}
-              onChange={(e) => setFilterCause(e.target.value)}
-              style={{ padding: "4px 8px", fontSize: "0.78rem", borderRadius: "6px", border: "1px solid var(--color-border)" }}
-            >
-              <option value="ALL">Tất cả nguyên nhân</option>
-              <option value="HARD_AVAILABILITY_CONFLICT">Bận cứng theo nguyện vọng</option>
-              <option value="TIMETABLE_COLLISION">Trùng lịch với lớp khác</option>
-              <option value="GLOBAL_INFEASIBILITY">Thiếu nguồn lực tiết học (Bottleneck)</option>
-              <option value="WORKLOAD_HARD_LIMIT">Đụng trần tải giảng dạy</option>
-              <option value="LOCKED_CONFLICT">Xung đột phân công đã khóa</option>
-              <option value="NO_CAPABILITY">Chưa có giảng viên đủ năng lực</option>
-            </select>
-          </label>
-
-          <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "0.78rem" }}>
-            <span>Trạng thái:</span>
-            <select
-              value={filterStatus}
-              onChange={(e) => setFilterStatus(e.target.value)}
-              style={{ padding: "4px 8px", fontSize: "0.78rem", borderRadius: "6px", border: "1px solid var(--color-border)" }}
-            >
-              <option value="ALL">Tất cả trạng thái</option>
-              <option value="NEW">Mới (Chưa xử lý)</option>
-              <option value="UNDER_REVIEW">Đang xem xét</option>
-              <option value="WAITING_FOR_DATA">Chờ dữ liệu</option>
-              <option value="MANUALLY_RESOLVED">Đã xử lý thủ công</option>
-              <option value="ACCEPTED_UNRESOLVED">Chấp nhận chưa phân</option>
-            </select>
-          </label>
-        </div>
-
-        <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-          <button type="button" className={styles.btnSm} onClick={onRefresh} title="Tải lại danh sách">
+        <label className={styles.unassignedField}>
+          <span>Tìm lớp hoặc môn</span>
+          <input type="search" placeholder="Nhập mã lớp hoặc môn" value={search} onChange={(event) => setSearch(event.target.value)} />
+        </label>
+        <label className={styles.unassignedField}>
+          <span>Nguyên nhân</span>
+          <select value={filterCause} onChange={(event) => setFilterCause(event.target.value)}>
+            <option value="ALL">Tất cả nguyên nhân</option>
+            <option value="HARD_AVAILABILITY_CONFLICT">Bận cứng theo nguyện vọng</option>
+            <option value="TIMETABLE_COLLISION">Trùng lịch với lớp khác</option>
+            <option value="GLOBAL_INFEASIBILITY">Thiếu giảng viên cùng ca</option>
+            <option value="WORKLOAD_HARD_LIMIT">Vượt giới hạn tải giảng dạy</option>
+            <option value="LOCKED_CONFLICT">Xung đột phân công đã khóa</option>
+            <option value="NO_CAPABILITY">Chưa có giảng viên đủ năng lực</option>
+          </select>
+        </label>
+        <label className={styles.unassignedField}>
+          <span>Trạng thái</span>
+          <select value={filterStatus} onChange={(event) => setFilterStatus(event.target.value)}>
+            <option value="ALL">Tất cả trạng thái</option>
+            <option value="NEW">Mới (Chưa xử lý)</option>
+            <option value="UNDER_REVIEW">Đang xem xét</option>
+            <option value="WAITING_FOR_DATA">Chờ dữ liệu</option>
+            <option value="ESCALATED">Đã lưu đề nghị xử lý</option>
+            <option value="MANUALLY_RESOLVED">Đã xử lý thủ công</option>
+            <option value="ACCEPTED_UNRESOLVED">Chấp nhận chưa phân</option>
+          </select>
+        </label>
+        <div className={styles.unassignedFilterActions}>
+          <button type="button" className={styles.btnSm} onClick={onRefresh}>
             <RefreshCw size={14} className={loading ? styles.spin : ""} /> Làm mới
           </button>
-          <span style={{ fontSize: "0.78rem", color: "var(--color-text-muted)", fontWeight: 600 }}>
-            {filtered.length} / {items.length} lớp
-          </span>
+          <span aria-live="polite">{loading ? "Đang tìm nguyên nhân…" : `${filtered.length} / ${items.length} lớp`}</span>
         </div>
       </div>
 
-      {bottlenecks.map((b, i) => (
-        <div key={i} className={styles.hitlLockCallout} style={{ background: "#fffbeb", borderColor: "#fde68a", color: "#92400e" }}>
-          <strong style={{ color: "#b45309" }}>
-            <AlertTriangle size={16} /> Nút thắt tài nguyên: Thứ {b.weekday}, tiết {b.period_range}
-          </strong>
-          <p>
-            Có {b.overlapping_classes_count} lớp diễn ra đồng thời nhưng chỉ có {b.available_lecturers_count} giảng viên có capability môn học và không bận cứng.
-            Thiếu hụt thực tế: {b.shortage} giảng viên. Đề xuất: Đổi lịch lớp hoặc mở rộng capability giảng viên.
-          </p>
+      {!loading && bottlenecks.size ? (
+        <div className={styles.unassignedWarning}>
+          <strong><AlertTriangle size={16} /> Khung giờ cần rà soát</strong>
+          <ul>{Array.from(bottlenecks, ([key, detail]) => (
+            <li key={key}>Thứ {detail.weekday}, tiết {detail.period_range}</li>
+          ))}</ul>
         </div>
-      ))}
+      ) : null}
 
-      <div className={styles.unassignedTableWrap}>
-        <table className={styles.unassignedTable}>
-          <thead>
-            <tr>
-              <th>Mã lớp</th>
-              <th>Môn học</th>
-              <th>Lịch học</th>
-              <th>Nguyên nhân chính</th>
-              <th>Ứng viên</th>
-              <th>Trạng thái xử lý</th>
-              <th>Thao tác</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.map((item) => {
-              const classObj = classes.find((c) => c.id === item.class_id);
-              const mergeAction = item.recommended_actions?.find((a) => a.type === "MERGE_CLASSES");
-              return (
-                <tr key={item.class_id}>
-                  <td>
-                    <strong>{item.class_code}</strong>
-                  </td>
-                  <td>
-                    <div>
-                      <strong>{item.course_name}</strong>
-                      <small style={{ display: "block", color: "var(--color-text-muted)" }}>{item.course_code} · {item.credits} TC</small>
+      {loading ? (
+        <div className={styles.emptyPanel} role="status">
+          <LoaderCircle size={18} className={styles.spin} /> Đang kiểm tra nguyên nhân các lớp chưa phân…
+        </div>
+      ) : filtered.length ? (
+        <ul className={styles.unassignedList}>
+          {filtered.map((item) => {
+            const classObj = classes.find((row) => row.id === item.class_id);
+            const mergeAction = item.recommended_actions?.find((action) => action.type === "MERGE_CLASSES");
+            const mergeIds = mergeAction?.candidate_class_ids ?? [];
+            const scheduleRows = item.schedule_summary.split(/\s*;\s*/).filter(Boolean);
+            return (
+              <li key={item.class_id} className={styles.unassignedCard}>
+                <header className={styles.unassignedCardHeader}>
+                  <div>
+                    <h3>{item.class_code}</h3>
+                    <p>{item.course_name}</p>
+                    <div className={styles.unassignedMeta}>
+                      <small>{item.course_code} · {item.credits} TC</small>
+                      <span className={styles.unassignedCount} data-eligible={item.eligible_candidates_count > 0}>
+                        {item.eligible_candidates_count}/{item.total_candidates_count} giảng viên khả thi
+                      </span>
                     </div>
-                  </td>
-                  <td>
-                    <span style={{ fontSize: "0.78rem" }}>{item.schedule_summary}</span>
-                  </td>
-                  <td>
-                    <span className={`${styles.rootCauseBadge} ${rootCauseBadgeClass(item.root_cause_severity)}`}>
-                      <AlertCircle size={13} /> {item.root_cause_label}
-                    </span>
-                    {mergeAction ? (
-                      <small style={{ display: "block", color: "#166534", marginTop: "4px", fontSize: "0.72rem", fontWeight: 600 }}>
-                        🔗 Gợi ý ghép ({mergeAction.candidate_class_codes?.length ?? 1} lớp)
-                      </small>
-                    ) : null}
-                  </td>
-                  <td>
-                    <span style={{ fontWeight: 600, color: item.eligible_candidates_count > 0 ? "#16a34a" : "#dc2626" }}>
-                      {item.eligible_candidates_count} / {item.total_candidates_count} GV
-                    </span>
-                  </td>
-                  <td>
-                    <select
-                      value={item.resolution_status}
-                      onChange={(e) => void onUpdateStatus(item.class_id, e.target.value)}
-                      style={{
-                        padding: "3px 7px",
-                        fontSize: "0.74rem",
-                        borderRadius: "5px",
-                        border: "1px solid var(--color-border)",
-                        background: "var(--color-surface)",
-                      }}
-                    >
+                  </div>
+                  <label className={`${styles.unassignedField} ${styles.unassignedStatus}`}>
+                    <span>Trạng thái xử lý</span>
+                    <select value={item.resolution_status} onChange={(event) => void onUpdateStatus(item.class_id, event.target.value)}>
                       <option value="NEW">Mới</option>
                       <option value="UNDER_REVIEW">Đang xem xét</option>
                       <option value="WAITING_FOR_DATA">Chờ dữ liệu</option>
+                      {item.resolution_status === "ESCALATED" ? <option value="ESCALATED" disabled>Đã lưu đề nghị xử lý</option> : null}
                       <option value="MANUALLY_RESOLVED">Đã xử lý thủ công</option>
                       <option value="ACCEPTED_UNRESOLVED">Chấp nhận chưa phân</option>
                     </select>
-                  </td>
-                  <td>
-                    <div className={styles.actionBtnGroup}>
-                      {mergeAction && onMergeClasses ? (
-                        <button
-                          type="button"
-                          className={styles.btnSm}
-                          style={{
-                            background: "#f0fdf4",
-                            borderColor: "#86efac",
-                            color: "#166534",
-                            fontWeight: 700,
-                          }}
-                          onClick={() => {
-                            const cids = mergeAction.candidate_class_ids || [];
-                            if (cids.length > 0) {
-                              void onMergeClasses([item.class_id, ...cids]);
-                            }
-                          }}
-                          title={`Ghép lớp ${item.class_code} với ${mergeAction.candidate_class_codes?.join(", ") ?? "lớp cùng môn"}`}
-                        >
-                          <Merge size={13} /> Ghép gỡ nghẽn
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className={`${styles.btnSm} ${styles.btnSmPrimary}`}
-                        onClick={() => classObj && onInspectClass(classObj)}
-                        title="Xem chi tiết 20 giảng viên và phân công"
-                      >
-                        <Users size={13} /> Phân công
+                  </label>
+                </header>
+                <div className={styles.unassignedFacts}>
+                  <div className={styles.unassignedFact}>
+                    <h4>Lịch học</h4>
+                    <ul className={styles.unassignedSchedule}>
+                      {scheduleRows.map((slot, index) => <li key={index}>{slot}</li>)}
+                    </ul>
+                  </div>
+                  <div className={styles.unassignedFact}>
+                    <h4>Nguyên nhân chính</h4>
+                    <span className={`${styles.rootCauseBadge} ${rootCauseBadgeClass(item.root_cause_severity)}`}>
+                      <AlertCircle size={13} /> {item.root_cause_label}
+                    </span>
+                    {item.recommended_actions?.[0]?.description ? <p>{item.recommended_actions[0].description}</p> : null}
+                    {mergeIds.length ? <p className={styles.mergeHint}>Có đề xuất ghép {mergeIds.length} lớp.</p> : null}
+                  </div>
+                </div>
+                {item.resolution_status === "ESCALATED" && item.resolution_notes ? (
+                  <details>
+                    <summary>Xem đề nghị đã lưu</summary>
+                    <p className={styles.escalationNote}>{item.resolution_notes}</p>
+                  </details>
+                ) : null}
+                <div className={styles.actionBtnGroup}>
+                  <div className={styles.classMainActions}>
+                    <button type="button" className={styles.primaryButton} onClick={() => onOpenOptions(item.class_id)}>
+                      Phương án xử lý
+                    </button>
+                    <button type="button" className={styles.secondaryButton} disabled={!classObj} onClick={() => classObj && onInspectClass(classObj)}>
+                      <Users size={15} /> Xem giảng viên
+                    </button>
+                    {mergeIds.length && onMergeClasses ? (
+                      <button type="button" className={styles.secondaryButton} onClick={() => void onMergeClasses([item.class_id, ...mergeIds])}>
+                        <Merge size={15} /> Ghép gỡ nghẽn
                       </button>
-                      <button
-                        type="button"
-                        className={styles.btnSm}
-                        onClick={() => onSwitchTab("calendar")}
-                        title="Xem khung giờ trên lịch tuần"
-                      >
-                        <CalendarRange size={13} /> Lịch
-                      </button>
-                      <button
-                        type="button"
-                        className={styles.btnSm}
-                        onClick={() => onSwitchTab("constraints")}
-                        title="Xem danh sách ràng buộc / nguyện vọng"
-                      >
-                        <Settings2 size={13} /> Nguyện vọng
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {!filtered.length && !loading ? (
-          <div className={styles.emptyPanel} style={{ padding: "30px" }}>
-            <CheckCircle2 size={24} color="#16a34a" />
-            <strong>Không có lớp nào phù hợp bộ lọc</strong>
-            <span>Hãy thay đổi điều kiện lọc hoặc từ khóa tìm kiếm.</span>
-          </div>
-        ) : null}
-        {loading ? (
-          <div className={styles.candidateLoading} style={{ padding: "30px", justifyContent: "center" }}>
-            <LoaderCircle size={18} className={styles.spin} /> Đang phân tích chẩn đoán TeachingGroups...
-          </div>
-        ) : null}
-      </div>
-    </div>
+                    ) : null}
+                  </div>
+                  <div className={styles.classContextActions}>
+                    <button type="button" className={styles.btnSm} onClick={() => onSwitchTab("calendar")}>
+                      <CalendarRange size={15} /> Lịch
+                    </button>
+                    <button type="button" className={styles.btnSm} onClick={() => onSwitchTab("constraints")}>
+                      <Settings2 size={15} /> Nguyện vọng
+                    </button>
+                  </div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <div className={styles.emptyPanel}>
+          <CheckCircle2 size={24} />
+          <strong>Không có lớp nào phù hợp bộ lọc</strong>
+          <span>Hãy thay đổi điều kiện lọc hoặc từ khóa tìm kiếm.</span>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -2775,6 +2791,7 @@ function SchedulingWorkspace({
   semesterId,
   busy,
   requestedTab,
+  requestedClassId,
   onRequestedTabConsumed,
   capReadiness,
   resultStale,
@@ -2788,7 +2805,6 @@ function SchedulingWorkspace({
   onUpdateConstraint,
   onDeleteConstraint,
   onManual,
-  onOverrideLock,
   onUnlock,
   onMergeClasses,
   onUnmergeClasses,
@@ -2804,6 +2820,7 @@ function SchedulingWorkspace({
   semesterId: number | null;
   busy: string | null;
   requestedTab: WorkspaceTab | null;
+  requestedClassId: number | null;
   onRequestedTabConsumed: () => void;
   capReadiness: CapabilityReadiness | null;
   resultStale: boolean;
@@ -2817,9 +2834,8 @@ function SchedulingWorkspace({
   onUpdateConstraint: (item: Constraint, payload: Partial<Constraint>) => void;
   onDeleteConstraint: (item: Constraint) => void;
   onManual: (classId: number, lecturerId: number, lock: boolean, allowOverride?: boolean, overrideReason?: string) => void;
-  onOverrideLock?: (classId: number, lecturerId: number, reason: string, lock: boolean) => void;
   onUnlock: (classId: number) => void;
-  onMergeClasses?: (classIds: number[]) => Promise<unknown> | void;
+  onMergeClasses?: (classIds: number[], preview?: ScenarioMergePreview) => Promise<boolean | undefined>;
   onUnmergeClasses?: (classIds: number[], mergedGroupId?: string) => Promise<unknown> | void;
   onNext: () => void;
   onSwitchView?: (view: View) => void;
@@ -2835,43 +2851,35 @@ function SchedulingWorkspace({
     setActionError(`${action}: ${reason instanceof Error ? reason.message : "không rõ nguyên nhân."}`);
   }, []);
   const [tab, setTab] = useState<WorkspaceTab>(requestedTab ?? "overview");
+  const [selectedClass, setSelectedClass] = useState<ClassItem | null>(() => classes.find((item) => item.id === requestedClassId) ?? null);
+  const inspectorRef = useRef<HTMLElement>(null);
+  const workspaceMenu = useRef<HTMLDetailsElement>(null);
+  const selectedClassId = selectedClass?.id;
   useEffect(() => {
     if (requestedTab) onRequestedTabConsumed();
   }, [requestedTab, onRequestedTabConsumed]);
-  const [selectedClass, setSelectedClass] = useState<ClassItem | null>(null);
+  useEffect(() => {
+    if (selectedClassId == null) return;
+    const inspector = inspectorRef.current;
+    inspector?.focus({ preventScroll: true });
+    inspector?.scrollIntoView?.({ block: "nearest" });
+  }, [selectedClassId]);
   const [selectedLecturerId, setSelectedLecturerId] = useState<number | null>(null);
   const [candidateAnalysisRows, setCandidateAnalysisRows] = useState<CandidateAnalysisItem[]>([]);
   const [candidateAnalysisLoading, setCandidateAnalysisLoading] = useState(false);
   const [candidateAnalysisError, setCandidateAnalysisError] = useState<string | null>(null);
-  const [problemFilter, setProblemFilter] = useState<"all" | "critical" | "warning" | "info">("all");
+  const [problemFilter, setProblemFilter] = useState<"all" | "critical" | "warning" | "info">(() => problems.some((item) => item.severity === "critical") ? "critical" : "all");
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [workload, setWorkload] = useState<Workload[]>([]);
   const [merges, setMerges] = useState<MergeCandidate[]>([]);
   const [seminars, setSeminars] = useState<Seminar[]>([]);
   const [runDiff, setRunDiff] = useState<RunDiff | null>(null);
-  const [latestRun, setLatestRun] = useState<{summary: Record<string, unknown>; score: number | null} | null>(null);
+  const [runs, setRuns] = useState<Awaited<ReturnType<typeof api.runs>>>([]);
+  const latestRun = runs[0];
 
   // Unassigned diagnostics state
   const [unassignedItems, setUnassignedItems] = useState<UnassignedDiagnosticItem[]>([]);
-  const [unassignedLoading, setUnassignedLoading] = useState(false);
-
-  // Human-in-the-Loop Lock Override Modal state
-  const [overrideModal, setOverrideModal] = useState<{
-    isOpen: boolean;
-    classItem: ClassItem;
-    lecturerId: number;
-    lecturerName: string;
-    collisionDetails?: string;
-    reason: string;
-    confirmedCheckbox: boolean;
-  } | null>(null);
-
-  // Privileged Final Export Modal state
-  const [privilegedExportModal, setPrivilegedExportModal] = useState<{
-    isOpen: boolean;
-    reason: string;
-    confirmedCheckbox: boolean;
-  } | null>(null);
+  const [unassignedLoading, setUnassignedLoading] = useState(true);
 
   const assigned = classes.filter((item) => Boolean(item.lecturer)).length;
   const hardProblems = problems.filter((item) => item.severity === "critical").length;
@@ -2881,20 +2889,26 @@ function SchedulingWorkspace({
   const solveBlockers: Array<{ text: string; tab?: WorkspaceTab; view?: View; action: string }> = [];
   const solveWarnings: Array<{ text: string; tab?: WorkspaceTab; view?: View; action: string }> = [];
   if (!classes.length) solveBlockers.push({ text: "Chưa có lớp học phần nào để phân công.", view: "inputs", action: "Về bước nhập dữ liệu" });
-  if (capReadiness && capReadiness.total_teaching_groups > 0 && capReadiness.unknown_coverage_pct === 100) {
+  const hasApprovedAssignment = classes.some((item) => item.locked_assignment && item.assignment_source === "MANUAL_OVERRIDE");
+  if (!hasApprovedAssignment && capReadiness && capReadiness.total_teaching_groups > 0 && capReadiness.unknown_coverage_pct === 100) {
     solveBlockers.push({ text: "Không lớp nào có giảng viên đủ năng lực. Hãy nạp ma trận năng lực hoặc phân công lịch sử trước khi chạy.", tab: "readiness", action: "Nạp năng lực" });
   } else if (capReadiness && capReadiness.zero_candidate_groups > 0) {
-    solveWarnings.push({ text: `${capReadiness.zero_candidate_groups} lớp chưa có giảng viên đủ năng lực nên chắc chắn sẽ không được phân công.`, tab: "readiness", action: "Bổ sung năng lực" });
+    solveWarnings.push({ text: `${capReadiness.zero_candidate_groups} lớp thiếu năng lực đã ghi nhận. Có thể rà soát từng lớp ở mục xử lý phân công.`, tab: "readiness", action: "Bổ sung năng lực" });
   }
   if (readiness && !readiness.valid_meetings) solveBlockers.push({ text: "Có lớp học phần không có buổi học nào nên không thể xếp lịch. Hãy kiểm tra nguồn lịch rồi kích hoạt lại.", view: "inputs", action: "Về bước nhập dữ liệu" });
   if (readiness && readiness.lecturers.need_review > 0) solveWarnings.push({ text: `${readiness.lecturers.need_review} giảng viên chưa xác thực danh tính.`, tab: "readiness", action: "Rà soát" });
-  if (pendingDrafts > 0) solveWarnings.push({ text: `${pendingDrafts} bản nháp nguyện vọng chưa duyệt — chưa vào solver.`, view: "preferences", action: "Duyệt nguyện vọng" });
-  if (unappliedDrafts > 0) solveWarnings.push({ text: `${unappliedDrafts} nguyện vọng đã xác nhận nhưng chưa áp dụng — chưa vào solver.`, view: "preferences", action: "Áp dụng nguyện vọng" });
+  if (pendingDrafts > 0) solveWarnings.push({ text: `${pendingDrafts} bản nháp nguyện vọng chưa duyệt — chưa dùng để phân công.`, view: "preferences", action: "Duyệt nguyện vọng" });
+  if (unappliedDrafts > 0) solveWarnings.push({ text: `${unappliedDrafts} nguyện vọng đã xác nhận nhưng chưa áp dụng — chưa dùng để phân công.`, view: "preferences", action: "Áp dụng nguyện vọng" });
   for (const item of precheck?.items ?? []) {
     if (item.severity === "blocking" && item.code !== "NO_CLASSES") solveBlockers.push({ text: `${item.title}. ${item.detail}`, tab: "overview", action: "Xem kiểm tra" });
   }
   const runBlocked = solveBlockers.length > 0;
-  const runWithChoice = () => onRun(confirmMergedRun);
+  const runWithChoice = () => {
+    setTab("overview");
+    setSelectedClass(null);
+    setRunDiff(null);
+    onRun(confirmMergedRun);
+  };
 
   const refreshPrecheck = useCallback(() => {
     if (!semesterId) return;
@@ -2951,10 +2965,10 @@ function SchedulingWorkspace({
         if (!current) return;
         setReadiness(nextReadiness); setWorkload(nextWorkload); setMerges(nextMerges); setSeminars(nextSeminars);
         const latest = runs[0];
-        setLatestRun(latest ?? null);
+        setRuns(runs);
         if (latest) void api.runDiff(latest.id, semesterId).then(diff => {if (current) setRunDiff(diff);}).catch(() => {if (current) setRunDiff(null);});
         else setRunDiff(null);
-      }).catch((reason: unknown) => {if (current) {setLatestRun(null); setRunDiff(null); reportError("Không tải được dữ liệu sẵn sàng / tải giảng dạy / phiên chạy", reason);}});
+      }).catch((reason: unknown) => {if (current) {setRuns([]); setRunDiff(null); reportError("Không tải được dữ liệu sẵn sàng / tải giảng dạy / phiên chạy", reason);}});
     return () => {current = false;};
   }, [semesterId, classes, constraints, metrics.optimization_status, reportError]);
 
@@ -2979,18 +2993,20 @@ function SchedulingWorkspace({
 
   const [mergeLoadingId, setMergeLoadingId] = useState<number | null>(null);
 
-  const handleMergeClasses = async (classIds: number[]) => {
+  const handleMergeClasses = async (classIds: number[], preview?: ScenarioMergePreview) => {
     if (!semesterId || classIds.length < 2) return;
     setMergeLoadingId(classIds[0]);
     try {
       if (onMergeClasses) {
-        await onMergeClasses(classIds);
+        if (!await onMergeClasses(classIds, preview)) return false;
       } else {
-        await api.mergeClasses(classIds, semesterId);
+        await api.mergeClasses(classIds, semesterId, undefined, preview);
       }
       refreshUnassigned();
+      return true;
     } catch (reason) {
       reportError("Không ghép được lớp học phần", reason);
+      return false;
     } finally {
       setMergeLoadingId(null);
     }
@@ -3015,9 +3031,9 @@ function SchedulingWorkspace({
 
   return <section className={styles.schedulingShell}>
     <header className={styles.workspaceHeading}>
-      <div><span className={styles.eyebrow}>BƯỚC 05</span><h2>Phân công giảng dạy</h2><p>Rà soát dữ liệu, chỉnh phân công và xử lý vấn đề trên một không gian làm việc.</p></div>
+      <h1>Phân công giảng dạy</h1>
       <div className={styles.runControls}>
-        <button type="button" className={styles.primaryButton} disabled={busy === "optimize" || runBlocked} title={runBlocked ? solveBlockers[0].text : undefined} onClick={runWithChoice}>{busy === "optimize" ? <LoaderCircle size={17} className={styles.spin} /> : <Play size={17} />}{busy === "optimize" ? "Đang tối ưu (tối đa 30 giây)…" : metrics.optimization_status === "not_run" ? "Chạy phân công" : "Chạy lại phân công"}</button>
+        <button type="button" className={metrics.optimization_status === "not_run" ? styles.primaryButton : styles.secondaryButton} disabled={!!busy || runBlocked} title={runBlocked ? solveBlockers[0].text : undefined} onClick={runWithChoice}>{busy === "optimize" ? <LoaderCircle size={17} className={styles.spin} /> : <Play size={17} />}{busy === "optimize" ? "Đang tối ưu (tối đa 30 giây)…" : metrics.optimization_status === "not_run" ? "Chạy phân công" : "Chạy lại phân công"}</button>
         {precheck?.stats.unconfirmed_merge_groups ? (
           <label className={styles.switchLabel}><input type="checkbox" checked={confirmMergedRun} onChange={(event) => setConfirmMergedRun(event.target.checked)} />Coi {precheck.stats.unconfirmed_merge_groups} nhóm ghép đề xuất là đã xác nhận</label>
         ) : null}
@@ -3035,22 +3051,27 @@ function SchedulingWorkspace({
         <div><strong>{metrics.optimization_status === "not_run" ? "Có thể chạy, nhưng kết quả sẽ chưa đầy đủ" : "Lưu ý về dữ liệu đầu vào"}</strong><ul className={styles.calloutList}>{solveWarnings.map((item) => <li key={item.text}>{item.text}<button type="button" className={styles.textButton} onClick={() => (item.tab ? setTab(item.tab) : item.view ? onSwitchView?.(item.view) : undefined)}>{item.action}</button></li>)}</ul></div>
       </div>
     ) : null}
-    {resultStale ? <StaleResultBanner reasons={staleReasons} busy={busy === "optimize"} blocked={runBlocked} onRun={runWithChoice} /> : null}
+    {resultStale ? <StaleResultBanner reasons={staleReasons} /> : null}
     <div className={styles.workspaceLayout}>
       <nav className={styles.workspaceNav} aria-label="Không gian phân công">
-        {workspaceItems.filter((item) => item.id !== "runs" || metrics.optimization_status !== "not_run").map((item) => {
-          const Icon = item.icon;
-          return (
-            <button type="button" key={item.id} className={tab === item.id ? styles.workspaceNavActive : ""} onClick={() => setTab(item.id)}>
-              <Icon size={17} />
-              {item.label}
-              {item.id === "unassigned" && metrics.unassigned_classes > 0 ? (
-                <small style={{ background: "#ef4444", color: "#fff" }}>{metrics.unassigned_classes}</small>
-              ) : null}
-              {item.id === "problems" && problems.length ? <small>{problems.length}</small> : null}
+        <div className={styles.workspacePrimary}>
+          {workspaceItems.filter((item) => mainWorkspaceTabs.has(item.id)).map(({ id, icon: Icon, label }) => (
+            <button type="button" key={id} aria-current={tab === id ? "page" : undefined} className={tab === id ? styles.workspaceNavActive : ""} onClick={() => { setTab(id); setSelectedClass(null); if (workspaceMenu.current) workspaceMenu.current.open = false; }}>
+              <Icon size={17} />{label}
+              {id === "unassigned" && metrics.unassigned_classes > 0 ? <small>{metrics.unassigned_classes}</small> : null}
             </button>
-          );
-        })}
+          ))}
+        </div>
+        <details ref={workspaceMenu} className={styles.workspaceMore}>
+          <summary>{mainWorkspaceTabs.has(tab) ? "Xem thêm" : workspaceItems.find((item) => item.id === tab)?.label}</summary>
+          <div>
+            {workspaceItems.filter((item) => !mainWorkspaceTabs.has(item.id) && (item.id !== "runs" || metrics.optimization_status !== "not_run")).map(({ id, label }) => (
+              <button type="button" key={id} aria-current={tab === id ? "page" : undefined} className={tab === id ? styles.workspaceNavActive : ""} onClick={() => { setTab(id); setSelectedClass(null); if (workspaceMenu.current) workspaceMenu.current.open = false; }}>
+                {label}{id === "problems" && hardProblems > 0 ? <small>{hardProblems} chặn xuất</small> : null}
+              </button>
+            ))}
+          </div>
+        </details>
       </nav>
       <div className={styles.workspaceCenter}>
         {tab === "overview" ? <>
@@ -3059,7 +3080,7 @@ function SchedulingWorkspace({
             <Metric label="Lớp học phần" value={String(metrics.classes)} detail="Tổng số trong kỳ" tone="blue" />
             <Metric label="Đã phân" value={String(assigned)} detail="Theo dữ liệu hiện tại" tone="green" />
             <Metric label="Chưa phân" value={String(metrics.unassigned_classes)} detail="Cần solver hoặc xử lý" tone="violet" />
-            <Metric label="Đã khóa" value={String(metrics.locked_classes)} detail="Solver không thay đổi" tone="blue" />
+            <Metric label="Đã khóa" value={String(metrics.locked_classes)} detail="Được giữ khi chạy lại" tone="blue" />
             <Metric label="Vấn đề nghiêm trọng" value={String(hardProblems)} detail="Cần trưởng bộ môn xử lý" tone={hardProblems ? "red" : "green"} />
           </div>
 
@@ -3086,27 +3107,20 @@ function SchedulingWorkspace({
                   ) : null}
                 </div>
               </div>
-              <button type="button" className={styles.primaryButton} onClick={() => setTab("unassigned")}>
-                Xử lý ngay ({metrics.unassigned_classes}) <ArrowRight size={16} />
+              <button type="button" className={styles.primaryButton} onClick={() => {
+                setTab("unassigned");
+                const remaining = classes.filter((item) => item.lecturer_id == null && !item.lecturer);
+                if (remaining.length === 1) inspectClass(remaining[0]);
+              }}>
+                Xử lý {metrics.unassigned_classes} lớp chưa phân <ArrowRight size={16} />
               </button>
             </div>
           ) : null}
 
-          {runDiff ? (
-            <div className={styles.reSolveDiffBanner}>
-              <div>
-                <strong>Kết quả chạy lại solver:</strong> Đã phân {runDiff.assigned} lớp · Chưa phân: {runDiff.unassigned} lớp · Đã thay đổi: {runDiff.changed_assignments} phân công.
-              </div>
-              {runDiff.unassigned > 0 ? (
-                <button type="button" className={styles.btnSm} onClick={() => setTab("unassigned")}>
-                  Xem lớp chưa phân
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          {runDiff ? <RunDiffPanel status={metrics.optimization_status} diff={runDiff} /> : null}
 
-          <div className={styles.readinessPanel}><div><span className={styles.eyebrow}>ĐIỀU KIỆN XUẤT FILE</span><strong>Bản nháp: xuất được · Bản chính thức: {finalReady ? "sẵn sàng" : "chưa sẵn sàng"}</strong><p>{finalReady ? "Có thể xuất file Final." : metrics.optimization_status === "not_run" ? "Chưa chạy phân công nên chưa có kết quả để xuất." : resultStale ? "Kết quả đã cũ vì dữ liệu thay đổi sau lần chạy gần nhất — hãy chạy lại trước khi xuất Final." : `Cần xử lý ${hardProblems} vấn đề nghiêm trọng và ${metrics.unassigned_classes} lớp chưa phân trước khi xuất bản chính thức.`}</p></div><button type="button" className={styles.secondaryButton} onClick={() => setTab("export")}>Xem điều kiện xuất<ArrowRight size={16} /></button></div>
-          <div className={styles.overviewSplit}><div className={styles.flatPanel}><div className={styles.panelHeader}><div><span>PHIÊN GẦN NHẤT</span><strong>{metrics.optimization_status === "not_run" ? "Chưa chạy solver" : metrics.optimization_status}</strong></div><ShieldCheck size={19} /></div><p>{metrics.optimization_status === "blocked" ? "Không thể tạo phương án mới vì có xung đột giữa các phân công đã khóa." : "Mỗi lần chạy tạo một snapshot độc lập; các phân công đã khóa được giữ nguyên."}</p></div><div className={styles.flatPanel}><div className={styles.panelHeader}><div><span>VẤN ĐỀ</span><strong>{problems.length} mục cần theo dõi</strong></div><ListChecks size={19} /></div>{problems.slice(0, 2).map((item) => <button type="button" key={`${item.code}-${item.entity_id}`} className={styles.problemPreview} onClick={() => { setTab("problems"); if (item.entity_type === "class_section") { const found = classes.find((row) => row.id === Number(item.entity_id)); if (found) inspectClass(found); } }}><AlertCircle size={16} /><span>{item.message}</span></button>)}</div></div>
+          <div className={styles.readinessPanel}><div><span className={styles.eyebrow}>ĐIỀU KIỆN XUẤT FILE</span><strong>Bản nháp: xuất được · Bản chính thức: {finalReady ? "sẵn sàng" : "chưa sẵn sàng"}</strong><p>{finalReady ? "Có thể xuất bản chính thức." : metrics.optimization_status === "not_run" ? "Chưa chạy phân công nên chưa có kết quả để xuất." : resultStale ? "Kết quả đã cũ vì dữ liệu thay đổi sau lần chạy gần nhất — hãy chạy lại trước khi xuất bản chính thức." : `Cần xử lý ${hardProblems} vấn đề nghiêm trọng và ${metrics.unassigned_classes} lớp chưa phân trước khi xuất bản chính thức.`}</p></div><button type="button" className={styles.secondaryButton} onClick={onNext}>Xuất kết quả<ArrowRight size={16} /></button></div>
+          <div className={styles.overviewSplit}><div className={styles.flatPanel}><div className={styles.panelHeader}><div><span>PHIÊN GẦN NHẤT</span><strong>{metrics.optimization_status === "not_run" ? "Chưa chạy phân công" : metrics.optimization_status}</strong></div><ShieldCheck size={19} /></div><p>{metrics.optimization_status === "blocked" ? "Không thể tạo phương án mới vì có xung đột giữa các phân công đã khóa." : "Mỗi lần chạy lưu một phiên riêng; các phân công đã khóa được giữ nguyên."}</p></div><div className={styles.flatPanel}><div className={styles.panelHeader}><div><span>VẤN ĐỀ</span><strong>{problems.length} mục cần theo dõi</strong></div><ListChecks size={19} /></div>{problems.slice(0, 2).map((item) => <button type="button" key={`${item.code}-${item.entity_id}`} className={styles.problemPreview} onClick={() => { setTab("problems"); if (item.entity_type === "class_section") { const found = classes.find((row) => row.id === Number(item.entity_id)); if (found) inspectClass(found); } }}><AlertCircle size={16} /><span>{item.message}</span></button>)}</div></div>
         </> : null}
         {tab === "unassigned" ? (
           <UnassignedWorkflowPanel
@@ -3114,10 +3128,11 @@ function SchedulingWorkspace({
             items={unassignedItems}
             loading={unassignedLoading}
             onInspectClass={inspectClass}
+            onOpenOptions={(classId) => setScenarioFor({ classId })}
             onSwitchTab={setTab}
             onRefresh={refreshUnassigned}
             onUpdateStatus={handleUpdateStatus}
-            onMergeClasses={handleMergeClasses}
+            onMergeClasses={async (classIds) => { await handleMergeClasses(classIds); }}
           />
         ) : null}
         {tab === "board" && semesterId ? <AssignmentBoard classes={classes} lecturers={lecturers} semesterId={semesterId} busy={!!busy} onAssign={(classId, lecturerId) => onManual(classId, lecturerId, false)} onOpenScenarios={(classId, lecturerId) => setScenarioFor({ classId, lecturerId })} /> : null}
@@ -3128,19 +3143,24 @@ function SchedulingWorkspace({
         {tab === "constraints" ? <><div className={styles.workspaceSectionTitle}><div><span>RÀNG BUỘC</span><h3>Lịch nguyện vọng giảng viên</h3></div><span>{constraints.length} quy tắc</span></div><PreferenceComposer lecturers={lecturers} constraints={constraints} busy={busy === "new-constraint"} onCreate={async (payload) => onCreate(payload)} onClose={() => undefined} /><WorkloadConstraintComposer lecturers={lecturers} busy={busy === "new-constraint"} onCreate={onCreate} /><CourseAssignmentConstraintComposer lecturers={lecturers} classes={classes} busy={busy === "new-constraint"} onCreate={onCreate} />{constraints.map((item) => <PreferenceRow key={item.id} item={item} lecturers={lecturers} busy={busy === `constraint-${item.id}`} onSave={onUpdateConstraint} onDelete={onDeleteConstraint} />)}</> : null}
         {tab === "seminars" ? <SeminarPanel lecturers={lecturers} seminars={seminars} semesterId={semesterId} onChanged={onSeminarChanged} /> : null}
         {tab === "merges" ? <MergePanel candidates={merges} onDecide={decideMerge} /> : null}
-        {tab === "problems" ? <div className={styles.problemLog}><div className={styles.tableToolbar}><div><strong>Problem Log</strong><small>Thông báo từ backend; không suy diễn thêm ở giao diện.</small></div><div className={styles.problemFilters}>{(["all", "critical", "warning", "info"] as const).map((filter) => <button type="button" key={filter} aria-pressed={problemFilter === filter} onClick={() => setProblemFilter(filter)}>{filter === "all" ? "Tất cả" : filter}</button>)}</div></div>{filteredProblems.length ? filteredProblems.map((item) => <article className={`${styles.problemRow} ${styles[`problem${item.severity}`]}`} key={`${item.code}-${item.entity_type}-${item.entity_id}`}><AlertCircle size={18} /><div><strong>{item.code.replaceAll("_", " ")}</strong><p>{item.message}</p>{item.reasons.length ? <small>{item.reasons.map((reason) => String(reason.reason ?? "")).filter(Boolean).join(" · ")}</small> : null}{item.reasons.flatMap((reason) => Array.isArray(reason.class_ids) ? reason.class_ids : []).map((classId) => <button type="button" className={styles.textButton} key={String(classId)} onClick={() => { const found = classes.find((row) => row.id === Number(classId)); if (found) { inspectClass(found); setTab("assignments"); } }}>Mở lớp {classes.find((row) => row.id === Number(classId))?.class_code ?? classId}<ArrowRight size={14} /></button>)}</div>{item.entity_type === "class_section" ? <button type="button" className={styles.textButton} onClick={() => { const found = classes.find((row) => row.id === Number(item.entity_id)); if (found) { inspectClass(found); setTab("assignments"); } }}>Xem lớp<ArrowRight size={15} /></button> : null}</article>) : <div className={styles.emptyPanel}><CheckCircle2 size={24} /><strong>Không có vấn đề cần xử lý</strong><span>Backend chưa ghi nhận diagnostic cho kỳ học này.</span></div>}</div> : null}
-        {tab === "runs" ? <><RunDiffPanel status={metrics.optimization_status} diff={runDiff} /><RunMetricsPanel summary={latestRun?.summary ?? null} score={latestRun?.score ?? null} /></> : null}
-        {tab === "export" ? <ExportReadiness metrics={metrics} problems={problems} semesterId={semesterId ?? undefined} finalReady={finalReady} resultStale={resultStale} onOpenPrivileged={() => setPrivilegedExportModal({ isOpen: true, reason: "", confirmedCheckbox: false })} /> : null}
+        {tab === "problems" ? <div className={styles.problemLog}><div className={styles.tableToolbar}><div><strong>Vấn đề cần xử lý</strong><small>{hardProblems} chặn xuất · {problems.length - hardProblems} mục theo dõi</small></div><div className={styles.problemFilters}>{(["all", "critical", "warning", "info"] as const).map((filter) => <button type="button" key={filter} aria-pressed={problemFilter === filter} onClick={() => setProblemFilter(filter)}>{problemSeverityLabels[filter]}</button>)}</div></div>{filteredProblems.length ? filteredProblems.map((item) => <article className={`${styles.problemRow} ${styles[`problem${item.severity}`]}`} key={`${item.code}-${item.entity_type}-${item.entity_id}`}><AlertCircle size={18} /><div><strong>{problemLabels[item.code] ?? problemSeverityLabels[item.severity]}</strong><p>{item.message}</p>{item.reasons.length ? <small>{item.reasons.map((reason) => String(reason.reason ?? "")).filter(Boolean).join(" · ")}</small> : null}{item.reasons.flatMap((reason) => Array.isArray(reason.class_ids) ? reason.class_ids : []).map((classId) => <button type="button" className={styles.textButton} key={String(classId)} onClick={() => { const found = classes.find((row) => row.id === Number(classId)); if (found) { inspectClass(found); setTab("assignments"); } }}>Mở lớp {classes.find((row) => row.id === Number(classId))?.class_code ?? classId}<ArrowRight size={14} /></button>)}</div>{item.entity_type === "class_section" ? <button type="button" className={styles.textButton} onClick={() => { const found = classes.find((row) => row.id === Number(item.entity_id)); if (found) { inspectClass(found); setTab("assignments"); } }}>Xem lớp<ArrowRight size={15} /></button> : null}</article>) : <div className={styles.emptyPanel}><CheckCircle2 size={24} /><strong>Không có vấn đề cần xử lý</strong><span>Không có mục nào trong bộ lọc đang chọn.</span></div>}</div> : null}
+        {tab === "runs" ? <>
+          {semesterId ? <RunHistoryPanel key={semesterId} runs={runs} semesterId={semesterId} onChanged={(id, hidden) => {
+            setRuns(current => current.map(run => run.id === id ? { ...run, hidden } : run));
+          }} /> : null}
+          <RunDiffPanel status={metrics.optimization_status} diff={runDiff} />
+          <RunMetricsPanel summary={latestRun?.summary ?? null} score={latestRun?.score ?? null} />
+        </> : null}
       </div>
       {selectedClass ? (
-        <aside className={styles.inspector} aria-label="Chi tiết TeachingGroup">
+        <aside ref={inspectorRef} tabIndex={-1} className={styles.inspector} aria-label="Chi tiết lớp học phần">
           <div className={styles.inspectorHeader}>
             <div>
-              <span>TEACHINGGROUP</span>
+              <span>Lớp học phần</span>
               <strong>{selectedClass.class_code}</strong>
               <small>{selectedClass.course_name}</small>
             </div>
-            <button type="button" className={styles.editIcon} onClick={() => setSelectedClass(null)} aria-label="Đóng inspector">
+            <button type="button" className={styles.editIcon} onClick={() => setSelectedClass(null)} aria-label="Đóng chi tiết lớp">
               <X size={16} />
             </button>
           </div>
@@ -3204,13 +3224,12 @@ function SchedulingWorkspace({
             return (
               <>
                 <div className={styles.drawerSubHeader}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span className={styles.eyebrow}>CHẨN ĐOÁN GỐC</span>
-                    <span className={`${styles.rootCauseBadge} ${diag.root_cause_severity === "critical" ? styles.badgeCritical : styles.badgeWarning}`}>
-                      {diag.root_cause_label}
-                    </span>
-                  </div>
+                  <span className={styles.eyebrow}>Nguyên nhân chính</span>
+                  <span className={`${styles.rootCauseBadge} ${diag.root_cause_severity === "critical" ? styles.badgeCritical : styles.badgeWarning}`}>
+                    {diag.root_cause_label}
+                  </span>
                   <small>{diag.recommended_actions?.[0]?.description ?? "Cần rà soát năng lực và lịch của các giảng viên."}</small>
+                  {diag.root_cause === "NO_CAPABILITY" ? <button type="button" className={styles.textButton} onClick={() => setScenarioFor({ classId: selectedClass.id })}>Xem cách bổ sung người dạy môn {selectedClass.course_name}<ArrowRight size={14} /></button> : null}
                 </div>
 
                 {mergeAction && !selectedClass.merged_group_id ? (
@@ -3290,110 +3309,98 @@ function SchedulingWorkspace({
             );
           })()}
 
-          <div className={styles.candidateList}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingBottom: "4px" }}>
-              <span>Ma trận 20 giảng viên</span>
-              <small style={{ color: "var(--color-text-muted)", fontSize: "0.72rem" }}>
-                {candidateAnalysisRows.filter((r) => r.is_eligible).length} khả dĩ
-              </small>
+          <section className={styles.inspectorCandidates} aria-label="Ứng viên giảng dạy">
+            <div className={styles.candidateSummary}>
+              <strong>Ứng viên giảng dạy</strong>
+              {candidateAnalysisLoading || candidateAnalysisError ? null : (
+                <span>{candidateAnalysisRows.filter((row) => row.is_eligible).length}/{candidateAnalysisRows.length} khả thi</span>
+              )}
             </div>
+            <div className={styles.inspectorCandidateList}>
+              {candidateAnalysisError ? <div className={styles.errorBanner} role="alert" style={{ position: "static" }}><AlertCircle size={16} /><span>{candidateAnalysisError}</span></div> : null}
+              {candidateAnalysisLoading ? (
+                <div className={styles.candidateLoading}>
+                  <LoaderCircle size={16} className={styles.spin} /> Đang kiểm tra năng lực và lịch giảng viên…
+                </div>
+              ) : (
+                candidateAnalysisRows.map((candidate) => {
+                  const chosen = candidate.is_currently_assigned ?? (selectedClass.lecturer_id === candidate.lecturer_id);
+                  const badgeClass =
+                    candidate.status_badge_variant === "success"
+                      ? styles.badgeSuccess
+                      : candidate.status_badge_variant === "danger"
+                      ? styles.badgeCritical
+                      : candidate.status_badge_variant === "warning"
+                      ? styles.badgeWarning
+                      : styles.badgeSecondary;
 
-            {candidateAnalysisError ? <div className={styles.errorBanner} role="alert" style={{ position: "static" }}><AlertCircle size={16} /><span>{candidateAnalysisError}</span></div> : null}
-            {candidateAnalysisLoading ? (
-              <div className={styles.candidateLoading}>
-                <LoaderCircle size={16} className={styles.spin} /> Đang phân tích năng lực & lịch 20 giảng viên…
-              </div>
-            ) : (
-              candidateAnalysisRows.map((candidate) => {
-                const chosen = candidate.is_currently_assigned ?? (selectedClass.lecturer_id === candidate.lecturer_id);
-                const badgeClass =
-                  candidate.status_badge_variant === "success"
-                    ? styles.badgeSuccess
-                    : candidate.status_badge_variant === "danger"
-                    ? styles.badgeCritical
-                    : candidate.status_badge_variant === "warning"
-                    ? styles.badgeWarning
-                    : styles.badgeSecondary;
+                  return (
+                    <div
+                      key={candidate.lecturer_id}
+                      className={`${styles.candidateRow} ${candidate.is_eligible ? styles.candidateEligible : ""} ${chosen ? styles.candidateSelected : ""}`}
+                      style={{ display: "flex", flexDirection: "column", gap: "6px", alignItems: "stretch", cursor: "default" }}
+                    >
+                      <div className={styles.candidateHeading}>
+                        <div>
+                          <strong>{candidate.lecturer_name}</strong>
+                          <span className={`${styles.rootCauseBadge} ${badgeClass}`}>
+                            {candidate.status_label}
+                          </span>
+                        </div>
+                        {candidate.is_eligible ? <CheckCircle2 size={16} color="#16a34a" /> : <AlertCircle size={16} color="#ef4444" />}
+                      </div>
 
-                return (
-                  <div
-                    key={candidate.lecturer_id}
-                    className={`${styles.candidateRow} ${candidate.is_eligible ? styles.candidateEligible : ""} ${chosen ? styles.candidateSelected : ""}`}
-                    style={{ display: "flex", flexDirection: "column", gap: "6px", alignItems: "stretch", cursor: "default" }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <span>
-                        <strong>{candidate.lecturer_name}</strong>
-                        <span className={`${styles.rootCauseBadge} ${badgeClass}`} style={{ marginLeft: "8px" }}>
-                          {candidate.status_label}
-                        </span>
-                      </span>
-                      {candidate.is_eligible ? <CheckCircle2 size={16} color="#16a34a" /> : <AlertCircle size={16} color="#ef4444" />}
-                    </div>
+                      {candidate.preference_source || candidate.conflicting_classes?.length ? (
+                        <details className={styles.candidateEvidence}>
+                          <summary>Xem lý do</summary>
+                          {candidate.preference_source ? (
+                            <p>{candidate.preference_source.sheet}!{candidate.preference_source.cell} · {candidate.preference_source.raw_text}</p>
+                          ) : null}
+                          {candidate.conflicting_classes?.length ? (
+                            <ul>{candidate.conflicting_classes.map((conflict, index) => (
+                              <li key={index}>Trùng {conflict.class_code}{conflict.overlapping_weeks.length ? ` · tuần ${conflict.overlapping_weeks.join(", ")}` : ""}</li>
+                            ))}</ul>
+                          ) : null}
+                        </details>
+                      ) : null}
 
-                    {candidate.preference_source ? (
-                      <small style={{ color: "#991b1b", fontSize: "0.72rem", background: "#fef2f2", padding: "3px 6px", borderRadius: 4 }}>
-                        📋 {candidate.preference_source.sheet}!{candidate.preference_source.cell}: {candidate.preference_source.raw_text}
-                      </small>
-                    ) : null}
-
-                    {candidate.conflicting_classes && candidate.conflicting_classes.length ? (
-                      <small style={{ color: "#991b1b", fontSize: "0.72rem", background: "#fef2f2", padding: "3px 6px", borderRadius: 4 }}>
-                        ⚠️ {candidate.conflicting_classes.map((c) => `Trùng với ${c.class_code} (${c.course_name}) tuần [${c.overlapping_weeks.join(", ")}]`).join("; ")}
-                      </small>
-                    ) : null}
-
-                    <div style={{ display: "flex", gap: "6px", marginTop: "2px", justifyContent: "flex-end" }}>
-                      {candidate.is_eligible ? (
-                        <>
+                      <div className={styles.candidateActions}>
+                        {candidate.is_eligible && (!selectedClass.locked_assignment || candidate.lecturer_id === selectedClass.lecturer_id) ? (
+                          <>
+                            <button
+                              type="button"
+                              className={styles.btnSm}
+                              disabled={!!busy}
+                              onClick={() => onManual(selectedClass.id, candidate.lecturer_id, false)}
+                            >
+                              Phân công
+                            </button>
+                            <button
+                              type="button"
+                              className={`${styles.btnSm} ${styles.btnSmPrimary}`}
+                              disabled={!!busy}
+                              onClick={() => onManual(selectedClass.id, candidate.lecturer_id, true)}
+                            >
+                              <Lock size={12} /> Phân & Khóa
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
                             className={styles.btnSm}
                             disabled={!!busy}
-                            onClick={() => onManual(selectedClass.id, candidate.lecturer_id, false)}
+                            onClick={() => setScenarioFor({ classId: selectedClass.id, lecturerId: candidate.lecturer_id })}
                           >
-                            Phân công
+                            Xem phương án xử lý
                           </button>
-                          <button
-                            type="button"
-                            className={`${styles.btnSm} ${styles.btnSmPrimary}`}
-                            disabled={!!busy}
-                            onClick={() => onManual(selectedClass.id, candidate.lecturer_id, true)}
-                          >
-                            <Lock size={12} /> Phân & Khóa
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className={styles.btnSm}
-                          style={{ color: "#b91c1c", borderColor: "#fca5a5" }}
-                          onClick={() => {
-                            const collisionDesc = candidate.conflicting_classes?.length
-                              ? candidate.conflicting_classes.map((c) => `Trùng lớp ${c.class_code} (${c.course_name}) tuần [${c.overlapping_weeks.join(", ")}]`).join("; ")
-                              : candidate.preference_source
-                              ? `Bận cứng: ${candidate.preference_source.raw_text}`
-                              : candidate.status_label;
-                            setOverrideModal({
-                              isOpen: true,
-                              classItem: selectedClass,
-                              lecturerId: candidate.lecturer_id,
-                              lecturerName: candidate.lecturer_name,
-                              collisionDetails: collisionDesc,
-                              reason: "",
-                              confirmedCheckbox: false,
-                            });
-                          }}
-                        >
-                          <Lock size={12} /> Ghi đè (HITL)
-                        </button>
-                      )}
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
         </aside>
       ) : null}
     </div>
@@ -3404,7 +3411,9 @@ function SchedulingWorkspace({
         semesterId={semesterId}
         focusLecturerId={scenarioFor.lecturerId ?? null}
         onClose={() => setScenarioFor(null)}
-        onMerge={(classIds) => handleMergeClasses(classIds)}
+        onMerge={async (classIds, preview) => {
+          if (!await handleMergeClasses(classIds, preview)) throw new Error("Không ghép được lớp học phần.");
+        }}
         onApplied={(message) => {
           setScenarioFor(null);
           setActionNotice(message);
@@ -3414,144 +3423,6 @@ function SchedulingWorkspace({
       />
     ) : null}
 
-    {/* Human-in-the-Loop Lock Override Modal */}
-    {overrideModal?.isOpen ? (
-      <div className={styles.modalOverlay}>
-        <div className={styles.modalBox}>
-          <div className={styles.modalHeader}>
-            <h3 style={{ display: "flex", alignItems: "center", gap: 8, color: "#b91c1c" }}>
-              <AlertTriangle size={20} /> Xác nhận ghi đè phân công (Human-in-the-Loop)
-            </h3>
-            <button type="button" className={styles.editIcon} onClick={() => setOverrideModal(null)}>
-              <X size={18} />
-            </button>
-          </div>
-          <div className={styles.modalBody}>
-            <div className={styles.hitlLockCallout}>
-              <strong><ShieldCheck size={16} /> Chính sách kiểm soát nghiêm ngặt:</strong>
-              <p>
-                Hệ thống và bộ giải <strong>KHÔNG</strong> bao giờ tự động phá khóa hoặc ép vi phạm ràng buộc.
-                Thao tác này là quyết định can thiệp trực tiếp của con người (Human-in-the-Loop) và sẽ được ghi vào
-                nhật ký kiểm toán (Audit Trail) với đầy đủ thông tin định danh và lý do.
-              </p>
-            </div>
-
-            <div>
-              <p style={{ margin: "0 0 6px 0", fontSize: "0.85rem" }}>
-                Lớp học phần: <strong>{overrideModal.classItem.class_code}</strong> — {overrideModal.classItem.course_name}
-              </p>
-              <p style={{ margin: "0 0 6px 0", fontSize: "0.85rem" }}>
-                Giảng viên chỉ định: <strong>{overrideModal.lecturerName}</strong>
-              </p>
-              {overrideModal.collisionDetails ? (
-                <div style={{ padding: "8px 12px", background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 6, fontSize: "0.78rem", color: "#991b1b" }}>
-                  <strong>Chi tiết vi phạm / xung đột:</strong> {overrideModal.collisionDetails}
-                </div>
-              ) : null}
-            </div>
-
-            <label className={styles.field}>
-              <span>Lý do ghi đè bắt buộc <small style={{ color: "#ef4444" }}>*</small></span>
-              <textarea
-                style={{ width: "100%", padding: "8px", borderRadius: 6, border: "1px solid var(--color-border)", minHeight: 70, fontSize: "0.82rem" }}
-                placeholder="Nhập lý do Trưởng bộ môn chỉ định ngoại lệ hoặc điều chỉnh giảng viên..."
-                value={overrideModal.reason}
-                onChange={(e) => setOverrideModal({ ...overrideModal, reason: e.target.value })}
-              />
-            </label>
-
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={overrideModal.confirmedCheckbox}
-                onChange={(e) => setOverrideModal({ ...overrideModal, confirmedCheckbox: e.target.checked })}
-              />
-              <span>Tôi đã đối chiếu thời khóa biểu và chịu trách nhiệm về quyết định ghi đè này.</span>
-            </label>
-          </div>
-          <div className={styles.modalFooter}>
-            <button type="button" className={styles.secondaryButton} onClick={() => setOverrideModal(null)}>
-              Hủy bỏ
-            </button>
-            <button
-              type="button"
-              className={styles.primaryButton}
-              style={{ background: "#dc2626", borderColor: "#dc2626" }}
-              disabled={!overrideModal.confirmedCheckbox || overrideModal.reason.trim().length < 5}
-              onClick={() => {
-                if (onOverrideLock) {
-                  onOverrideLock(overrideModal.classItem.id, overrideModal.lecturerId, overrideModal.reason, true);
-                } else {
-                  onManual(overrideModal.classItem.id, overrideModal.lecturerId, true, true, overrideModal.reason);
-                }
-                setOverrideModal(null);
-              }}
-            >
-              <Lock size={15} /> Tôi chịu trách nhiệm, Mở khóa & Ghi đè phân công
-            </button>
-          </div>
-        </div>
-      </div>
-    ) : null}
-
-    {/* Privileged Final Export Modal */}
-    {privilegedExportModal?.isOpen ? (
-      <div className={styles.modalOverlay}>
-        <div className={styles.modalBox}>
-          <div className={styles.modalHeader}>
-            <h3 style={{ display: "flex", alignItems: "center", gap: 8, color: "#b91c1c" }}>
-              <ShieldCheck size={20} /> Xuất Final với quyền Trưởng bộ môn (Ghi đè)
-            </h3>
-            <button type="button" className={styles.editIcon} onClick={() => setPrivilegedExportModal(null)}>
-              <X size={18} />
-            </button>
-          </div>
-          <div className={styles.modalBody}>
-            <div className={styles.hitlLockCallout}>
-              <strong>Cảnh báo xuất file chính thức chưa hoàn tất 100%:</strong>
-              <p>
-                Hiện tại vẫn còn <strong>{metrics.unassigned_classes} TeachingGroup chưa được phân công</strong>.
-                Theo quy định thông thường, file Final yêu cầu 100% lớp học phần phải có giảng viên.
-                Bạn đang sử dụng quyền Trưởng bộ môn để phê duyệt xuất phương án đặc cách.
-              </p>
-            </div>
-            <label className={styles.field}>
-              <span>Lý do phê duyệt xuất đặc cách <small style={{ color: "#ef4444" }}>*</small></span>
-              <textarea
-                style={{ width: "100%", padding: "8px", borderRadius: 6, border: "1px solid var(--color-border)", minHeight: 70, fontSize: "0.82rem" }}
-                placeholder="Ví dụ: Các lớp chưa phân sẽ được Nhà trường ghép lớp bổ sung hoặc mời thỉnh giảng sau..."
-                value={privilegedExportModal.reason}
-                onChange={(e) => setPrivilegedExportModal({ ...privilegedExportModal, reason: e.target.value })}
-              />
-            </label>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={privilegedExportModal.confirmedCheckbox}
-                onChange={(e) => setPrivilegedExportModal({ ...privilegedExportModal, confirmedCheckbox: e.target.checked })}
-              />
-              <span>Xác nhận chịu trách nhiệm xuất file với các lớp chưa phân công.</span>
-            </label>
-          </div>
-          <div className={styles.modalFooter}>
-            <button type="button" className={styles.secondaryButton} onClick={() => setPrivilegedExportModal(null)}>
-              Hủy bỏ
-            </button>
-            <DownloadLink
-              className={styles.primaryButton}
-              style={{ background: "#dc2626", borderColor: "#dc2626", pointerEvents: (!privilegedExportModal.confirmedCheckbox || privilegedExportModal.reason.trim().length < 5) ? "none" : "auto", opacity: (!privilegedExportModal.confirmedCheckbox || privilegedExportModal.reason.trim().length < 5) ? 0.5 : 1 }}
-              href={api.exportPostUrl(semesterId ?? undefined)}
-              post={{ mode: "final", export_type: "detailed", allow_unassigned_override: true, override_reason: privilegedExportModal.reason }}
-              onDone={() => setPrivilegedExportModal(null)}
-            >
-              <Download size={16} /> Xác nhận & Xuất Final Excel
-            </DownloadLink>
-          </div>
-        </div>
-      </div>
-    ) : null}
-
-    <div className={styles.stickyContinue}><span>Các thay đổi thủ công được kiểm tra với backend trước khi lưu.</span><button type="button" className={styles.primaryButton} onClick={onNext}>Rà soát để xuất<ArrowRight size={16} /></button></div>
   </section>;
 }
 
@@ -3577,78 +3448,6 @@ function DownloadLink({ href, post, className, style, onDone, children }: { href
       </button>
       {error ? <small role="alert" style={{ display: "block", width: "100%", color: "var(--color-danger)" }}>{error}</small> : null}
     </>
-  );
-}
-
-function ExportReadiness({
-  metrics,
-  problems,
-  semesterId,
-  finalReady,
-  resultStale,
-  onOpenPrivileged,
-}: {
-  metrics: DashboardMetrics;
-  problems: Problem[];
-  semesterId?: number;
-  finalReady: boolean;
-  resultStale: boolean;
-  onOpenPrivileged?: () => void;
-}) {
-  const critical = problems.filter((item) => item.severity === "critical");
-  return (
-    <div className={styles.exportReadiness}>
-      <div className={styles.flatPanel}>
-        <span className={styles.eyebrow}>DRAFT EXPORT</span>
-        <strong>Luôn giữ nguyên cấu trúc file nguồn</strong>
-        <p>Chỉ cập nhật ô giảng viên trong bản copy; các ô và thứ tự dòng khác được bảo toàn. Các lớp chưa phân được ghi rõ nhãn &ldquo;Chưa phân công&rdquo;.</p>
-        <DownloadLink className={styles.primaryButton} href={api.exportUrl("draft", semesterId)}>
-          <FileSpreadsheet size={17} />
-          Xuất Draft Excel
-        </DownloadLink>
-      </div>
-      <div className={styles.flatPanel}>
-        <span className={styles.eyebrow}>FINAL EXPORT</span>
-        <strong>{finalReady ? "Sẵn sàng xuất Final" : "Final export chưa sẵn sàng"}</strong>
-        <p>
-          {finalReady
-            ? "Không còn điều kiện blocking theo dữ liệu backend."
-            : resultStale
-              ? "Kết quả phân công đã cũ vì dữ liệu đã thay đổi sau lần chạy gần nhất. Hãy chạy lại trước khi xuất Final."
-              : `${critical.length} vấn đề nghiêm trọng · ${metrics.unassigned_classes} lớp chưa phân.`}
-        </p>
-        {!finalReady && critical.length ? (
-          <ul>
-            {critical.map((item) => (
-              <li key={`${item.code}-${item.entity_id}`}>{item.message}</li>
-            ))}
-          </ul>
-        ) : null}
-        {finalReady ? (
-          <DownloadLink className={styles.primaryButton} href={api.exportUrl("final", semesterId)}>
-            <Download size={17} />
-            Xuất Final Excel
-          </DownloadLink>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
-            <button type="button" className={styles.secondaryButton} disabled>
-              <Lock size={16} />
-              Cần xử lý trước khi xuất
-            </button>
-            {metrics.unassigned_classes > 0 && !resultStale && onOpenPrivileged ? (
-              <button
-                type="button"
-                className={styles.secondaryButton}
-                style={{ color: "#dc2626", borderColor: "#fca5a5" }}
-                onClick={onOpenPrivileged}
-              >
-                <ShieldCheck size={16} /> Xuất Final quyền Trưởng bộ môn (Ghi đè)
-              </button>
-            ) : null}
-          </div>
-        )}
-      </div>
-    </div>
   );
 }
 
@@ -3789,7 +3588,7 @@ function ReadinessPanel({ readiness, capReadiness, lecturers, issues, semesterId
         <strong>{readiness.ready ? "Dữ liệu sẵn sàng chạy solver" : "Cần rà soát dữ liệu trước khi chạy solver"}</strong>
         <div className={styles.metricGrid}>
           <Metric label="Giảng viên" value={String(readiness.lecturers.total)} detail={`${readiness.lecturers.resolved} đã xác thực · ${readiness.lecturers.need_review} cần rà soát`} tone={readiness.lecturers.need_review ? "red" : "green"} />
-          <Metric label="TeachingGroups" value={String(readiness.teaching_groups)} detail={`${readiness.meetings} meetings`} tone="blue" />
+          <Metric label="TeachingGroups" value={String(readiness.teaching_groups)} detail={`${readiness.meetings} buổi`} tone="blue" />
           <Metric label="Capability" value={String(readiness.groups_without_capability)} detail="lớp chưa có capability" tone={readiness.groups_without_capability ? "red" : "green"} />
         </div>
         {readiness.warnings.length ? <ul>{readiness.warnings.map((item) => <li key={`${item.code}-${item.message}`}><strong>{item.code}</strong> · {item.message}</li>)}</ul> : <p>✓ Lecturer identity, meeting và capability hiện không có cảnh báo blocking.</p>}
@@ -3821,11 +3620,11 @@ function WorkloadPanel({ workload }: { workload: Workload[] }) {
   const [descending, setDescending] = useState(true);
   const rows = [...workload].sort((left, right) => descending ? right.periods - left.periods : left.periods - right.periods);
   const average = rows.length ? rows.reduce((sum, item) => sum + item.periods, 0) / rows.length : 0;
-  return <div className={styles.flatPanel}><div className={styles.panelHeader}><div><span>WORKLOAD</span><strong>Tải giảng dạy theo giảng viên</strong></div><button type="button" className={styles.secondaryButton} onClick={() => setDescending(!descending)}>{descending ? "Nhiều → ít" : "Ít → nhiều"}</button></div><table className={styles.assignmentTable}><thead><tr><th>Giảng viên</th><th>Groups</th><th>Meetings</th><th>Periods</th><th>Credits</th><th>Trạng thái</th></tr></thead><tbody>{rows.map((item) => <tr key={item.lecturer_id}><td>{item.lecturer}</td><td>{item.teaching_groups}</td><td>{item.meetings}</td><td>{item.periods}</td><td>{item.credits}</td><td>{item.periods > average * 1.4 ? "HIGH LOAD" : item.periods < average * 0.6 ? "LOW LOAD" : "Cân bằng"}</td></tr>)}</tbody></table></div>;
+  return <div className={styles.flatPanel}><div className={styles.panelHeader}><div><strong>Tải giảng dạy theo giảng viên</strong></div><button type="button" className={styles.secondaryButton} onClick={() => setDescending(!descending)}>{descending ? "Nhiều → ít" : "Ít → nhiều"}</button></div><table className={styles.assignmentTable}><thead><tr><th>Giảng viên</th><th>Lớp</th><th>Buổi</th><th>Tiết</th><th>Tín chỉ</th><th>Trạng thái</th></tr></thead><tbody>{rows.map((item) => <tr key={item.lecturer_id}><td>{item.lecturer}</td><td>{item.teaching_groups}</td><td>{item.meetings}</td><td>{item.periods}</td><td>{item.credits}</td><td>{item.periods > average * 1.4 ? "Tải cao" : item.periods < average * 0.6 ? "Tải thấp" : "Cân bằng"}</td></tr>)}</tbody></table></div>;
 }
 
 function MergePanel({ candidates, onDecide }: { candidates: MergeCandidate[]; onDecide: (candidate: MergeCandidate, confirmed: boolean) => void }) {
-  return <div className={styles.flatPanel}><span className={styles.eyebrow}>MERGE REVIEW</span><strong>Chỉ ghép khi cùng môn, toàn bộ lịch tương ứng và cùng phòng.</strong>{candidates.length ? <table className={styles.assignmentTable}><thead><tr><th>Loại</th><th>Lớp</th><th>Trùng</th><th>Khác</th><th>Trạng thái</th></tr></thead><tbody>{candidates.map((item) => <tr key={item.id}><td>{item.kind === "PARTIAL" ? "PARTIAL · Review-only" : "FULL"}</td><td>{item.classes.map((row) => row.class_code).join(" ↔ ")}</td><td>{item.matched_meetings} meetings</td><td>{item.different_meetings} meetings</td><td>{item.status}{item.kind === "FULL" && item.status === "candidate" ? <span className={styles.inlineFields}><button type="button" className={styles.secondaryButton} onClick={() => onDecide(item, true)}>Xác nhận ghép</button><button type="button" className={styles.secondaryButton} onClick={() => onDecide(item, false)}>Không ghép</button></span> : null}</td></tr>)}</tbody></table> : <p>Không có merge candidate.</p>}<small>Partial merge chỉ được phát hiện, hiển thị số meeting trùng/khác và yêu cầu review; chưa tự thay đổi solver ở cấp Meeting.</small></div>;
+  return <div className={styles.flatPanel}><span className={styles.eyebrow}>RÀ SOÁT LỚP GHÉP</span><strong>Chỉ ghép khi cùng môn, toàn bộ lịch tương ứng và cùng phòng.</strong>{candidates.length ? <table className={styles.assignmentTable}><thead><tr><th>Loại</th><th>Lớp</th><th>Trùng</th><th>Khác</th><th>Trạng thái</th></tr></thead><tbody>{candidates.map((item) => <tr key={item.id}><td>{item.kind === "PARTIAL" ? "Trùng một phần" : "Trùng toàn bộ"}</td><td>{item.classes.map((row) => row.class_code).join(" ↔ ")}</td><td>{item.matched_meetings} buổi</td><td>{item.different_meetings} buổi</td><td>{item.status}{item.kind === "FULL" && item.status === "candidate" ? <span className={styles.inlineFields}><button type="button" className={styles.secondaryButton} onClick={() => onDecide(item, true)}>Xác nhận ghép</button><button type="button" className={styles.secondaryButton} onClick={() => onDecide(item, false)}>Không ghép</button></span> : null}</td></tr>)}</tbody></table> : <p>Chưa có đề xuất ghép lớp.</p>}<small>Các lớp chỉ trùng một phần lịch cần được rà soát riêng.</small></div>;
 }
 
 const seminarDays = [2, 3, 4, 5, 6, 7];
@@ -3933,8 +3732,80 @@ function SeminarPanel({ lecturers, seminars, semesterId, onChanged }: { lecturer
   </div>;
 }
 
+function RunHistoryPanel({ runs, semesterId, onChanged }: {
+  runs: Awaited<ReturnType<typeof api.runs>>;
+  semesterId: number;
+  onChanged: (id: number, hidden: boolean) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const visibleRuns = runs.filter(run => showHidden || !run.hidden);
+  const hiddenCount = runs.filter(run => run.hidden).length;
+
+  async function changeVisibility(id: number, hidden: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await api.setRunHistoryVisibility(id, semesterId, hidden);
+      onChanged(saved.id, saved.hidden);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Không cập nhật được lịch sử chạy.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className={styles.flatPanel} aria-label="Các phiên chạy">
+    <h3>Các phiên chạy</h3>
+    <p>Có thể hiện lại phiên đã ẩn. Kết quả phân công của phiên vẫn được lưu.</p>
+    {hiddenCount > 0 ? <label className={styles.switchLabel}>
+      <input type="checkbox" checked={showHidden} onChange={event => setShowHidden(event.target.checked)} />
+      Hiện phiên đã ẩn ({hiddenCount})
+    </label> : null}
+    {error ? <p role="alert">{error}</p> : null}
+    {visibleRuns.length ? <div className={styles.tableWrap}>
+      <table className={styles.assignmentTable}>
+        <thead><tr><th>Phiên</th><th>Thời điểm</th><th>Kết quả</th><th>Thao tác</th></tr></thead>
+        <tbody>{visibleRuns.map(run => <tr key={run.id}>
+          <td>#{run.id}{run.hidden ? " · Đã ẩn" : ""}</td>
+          <td>{new Date(run.created_at.endsWith("Z") || /[+-]\d\d:\d\d$/.test(run.created_at) ? run.created_at : `${run.created_at}Z`).toLocaleString("vi-VN", { timeZone: "Asia/Ho_Chi_Minh" })}</td>
+          <td>{run.status}</td>
+          <td>{run.hidden || run.can_hide ? <button type="button" className={styles.secondaryButton} disabled={busy} onClick={() => void changeVisibility(run.id, !run.hidden)}>
+            {run.hidden ? "Hiện lại" : "Ẩn phiên"}
+          </button> : "Phiên được giữ"}</td>
+        </tr>)}</tbody>
+      </table>
+    </div> : <p>Chưa có phiên chạy để hiển thị.</p>}
+  </section>;
+}
+
 function RunDiffPanel({ status, diff }: { status: string; diff: RunDiff | null }) {
-  return <div className={styles.flatPanel}><span className={styles.eyebrow}>RE-SOLVE RESULT</span><strong className={styles.runStatus}>{status}</strong>{diff ? <><p>Assigned: {diff.assigned} · Unassigned: {diff.unassigned} · Changed: {diff.changed_assignments} · New problems: {diff.new_problems} · Resolved: {diff.resolved_problems}</p>{diff.changes.length ? <table className={styles.assignmentTable}><thead><tr><th>TeachingGroup</th><th>Before</th><th>After</th><th>Source</th><th>Lock</th></tr></thead><tbody>{diff.changes.map((item) => <tr key={item.class_id}><td>{item.class_code}</td><td>{item.before_lecturer ?? "—"}</td><td>{item.after_lecturer ?? "—"}</td><td>{item.source ?? "—"}</td><td>{item.locked ? "Locked" : "—"}</td></tr>)}</tbody></table> : <p>Không có thay đổi so với phiên trước.</p>}</> : <p>Chưa có diff vì chưa có hai phiên solver liên tiếp.</p>}</div>;
+  return (
+    <section className={styles.flatPanel} aria-labelledby="run-summary">
+      <h2 id="run-summary">Kết quả lần phân công gần nhất</h2>
+      <strong className={styles.runStatus}>{runStatusLabels[status] ?? "Chưa xác định kết quả"}</strong>
+      {diff && !diff.historical ? <>
+        <p>Đã phân {diff.assigned} lớp · Chưa phân {diff.unassigned} lớp
+          {diff.previous_run_id ? ` · ${diff.changed_assignments} lớp thay đổi · ${diff.unchanged_assignments?.length ?? Math.max(0, diff.assigned - diff.changes.filter((item) => item.after_lecturer != null).length)} lớp giữ nguyên` : " · Lần phân công đầu tiên"}
+        </p>
+        {diff.previous_run_id && diff.changes.length ? (
+          <div className={styles.assignmentTableWrap}>
+            <table className={styles.assignmentTable}>
+              <thead><tr><th>Lớp</th><th>Giảng viên trước</th><th>Giảng viên sau</th><th>Trạng thái</th></tr></thead>
+              <tbody>{diff.changes.map((item) => <tr key={item.class_id}><td>{item.class_code}</td><td>{item.before_lecturer ?? "Chưa phân"}</td><td>{item.after_lecturer ?? "Chưa phân"}</td><td>{item.locked ? "Đã khóa" : "—"}</td></tr>)}</tbody>
+            </table>
+          </div>
+        ) : null}
+        {diff.unchanged_assignments?.length ? (
+          <details><summary>Xem {diff.unchanged_assignments.length} lớp giữ nguyên</summary><ul>{diff.unchanged_assignments.map((item) => <li key={item.class_id}>{item.class_code} · {item.lecturer ?? "Chưa xác định"}</li>)}</ul></details>
+        ) : null}
+        {diff.unassigned_classes?.length ? (
+          <details><summary>Xem {diff.unassigned_classes.length} lớp còn thiếu giảng viên</summary><ul>{diff.unassigned_classes.map((item) => <li key={item.class_id}>{item.class_code}</li>)}</ul></details>
+        ) : null}
+      </> : <p>Chưa có dữ liệu so sánh cho phiên này.</p>}
+    </section>
+  );
 }
 
 // Retained only as a compatibility view while the scheduling workspace is
@@ -3990,20 +3861,26 @@ function CalendarPreview({ classes }: { classes: ClassItem[] }) {
   return <AppleCalendarView classes={classes} />;
 }
 
-function PublishView({ metrics, problems, semesterId, resultStale, staleReasons, onSwitchView }: { metrics: DashboardMetrics; problems: Problem[]; semesterId?: number; resultStale: boolean; staleReasons: string[]; onSwitchView: (view: View) => void }) {
+function PublishView({ metrics, problems, semesterId, resultStale, staleReasons, onResolve, onConfigureTemplate }: { metrics: DashboardMetrics; problems: Problem[]; semesterId?: number; resultStale: boolean; staleReasons: string[]; onResolve: () => void; onConfigureTemplate: () => void }) {
   const [privilegedModal, setPrivilegedModal] = useState<{
     isOpen: boolean;
     reason: string;
     confirmedCheckbox: boolean;
   } | null>(null);
 
+  const exceptionDialog = useRef<HTMLDialogElement>(null);
+  const exceptionOpen = Boolean(privilegedModal?.isOpen);
+  useEffect(() => {
+    if (exceptionOpen && exceptionDialog.current && !exceptionDialog.current.open) exceptionDialog.current.showModal();
+  }, [exceptionOpen]);
+
   const critical = problems.filter((item) => item.severity === "critical");
   const ready = metrics.classes > 0 && metrics.unassigned_classes === 0 && critical.length === 0 && ["optimal", "feasible"].includes(metrics.optimization_status) && !resultStale;
 
   return (
     <section className={styles.viewEnter}>
-      <PageHeading eyebrow="BƯỚC 06" title="Chốt và xuất kết quả" text="Một bản phát hành giữ nguyên dữ liệu nguồn, ràng buộc và phương án đã được trưởng bộ môn phê duyệt." />
-      {resultStale ? <StaleResultBanner reasons={staleReasons} onGoWorkspace={() => onSwitchView("workspace")} /> : null}
+      <PageHeading eyebrow="BƯỚC 06" title="Xuất kết quả" text="Tải bản nháp để kiểm tra hoặc xuất bản chính thức khi đã xử lý xong các vướng mắc." action={<button type="button" className={styles.secondaryButton} onClick={onConfigureTemplate}>Cấu hình mẫu đầu ra</button>} />
+      {resultStale ? <StaleResultBanner reasons={staleReasons} /> : null}
       <div className={styles.publishCard}>
         <span className={`${styles.publishSeal} ${ready ? styles.sealReady : ""}`}>
           {ready ? <CheckCircle2 size={28} /> : <AlertCircle size={28} />}
@@ -4012,14 +3889,14 @@ function PublishView({ metrics, problems, semesterId, resultStale, staleReasons,
           <strong>{ready ? "Phương án đã sẵn sàng công bố" : "Chưa đủ điều kiện xuất bản chính thức"}</strong>
           <p>
             {ready
-              ? "Không còn lớp chưa phân và không có vấn đề blocking."
+              ? "Tất cả lớp đã có giảng viên và không còn vấn đề chặn xuất."
               : resultStale
-                ? "Kết quả phân công đã cũ — chạy lại ở bước Phân công trước khi xuất Final."
-                : `${critical.length} vấn đề nghiêm trọng · ${metrics.unassigned_classes} lớp chưa phân. Hãy mở tab “Lớp chưa phân” hoặc “Vấn đề” ở bước Phân công để xử lý.`}
+                ? "Dữ liệu đã thay đổi. Chạy lại phân công trước khi xuất bản chính thức."
+                : `${critical.length} vấn đề nghiêm trọng · ${metrics.unassigned_classes} lớp chưa phân. `}
           </p>
         </div>
       </div>
-      {!ready ? <div className={styles.calloutActions} style={{ marginBottom: 12 }}><button type="button" className={styles.primaryButton} onClick={() => onSwitchView("workspace")}>Quay lại bước Phân công<ArrowRight size={16} /></button></div> : null}
+      {!ready ? <div className={styles.calloutActions} style={{ marginBottom: 12 }}><button type="button" className={styles.primaryButton} onClick={onResolve}>{resultStale ? "Xem dữ liệu đã thay đổi" : critical.length ? "Xử lý vấn đề chặn xuất" : metrics.unassigned_classes ? `Xử lý ${metrics.unassigned_classes} lớp chưa phân` : "Kiểm tra lại phương án"}<ArrowRight size={16} /></button></div> : null}
       <p style={{ margin: "0 0 10px", color: "var(--color-text-muted)", fontSize: "0.82rem" }}>Bản nháp xuất được bất cứ lúc nào để xem thử. Bản chính thức chỉ xuất khi mọi lớp đã có giảng viên và không còn vấn đề nghiêm trọng.</p>
       <div className={styles.exportGrid}>
         <DownloadLink className={styles.exportCard} href={api.exportUrl("draft", semesterId, "detailed")}>
@@ -4047,7 +3924,10 @@ function PublishView({ metrics, problems, semesterId, resultStale, staleReasons,
             </span>
             <Download size={17} />
           </DownloadLink>
-        ) : resultStale ? null : (
+        ) : null}
+      </div>
+      {!resultStale && critical.length === 0 && metrics.unassigned_classes > 0 && ["optimal", "feasible"].includes(metrics.optimization_status) ? (
+        <div className={styles.exceptionExport}>
           <button
             type="button"
             className={styles.exportCard}
@@ -4056,22 +3936,21 @@ function PublishView({ metrics, problems, semesterId, resultStale, staleReasons,
           >
             <ShieldCheck size={22} color="#dc2626" />
             <span>
-              <strong style={{ color: "#991b1b" }}>Xuất bản chính thức theo quyền Trưởng bộ môn</strong>
-              <small style={{ color: "#b91c1c" }}>Đặc cách xuất khi còn {metrics.unassigned_classes} lớp chưa phân (có ghi lại lý do)</small>
+              <strong style={{ color: "#991b1b" }}>Xin xuất đặc cách</strong>
+              <small style={{ color: "#b91c1c" }}>Còn {metrics.unassigned_classes} lớp chưa phân. Cần ghi lý do và xác nhận trách nhiệm.</small>
             </span>
             <Download size={17} color="#dc2626" />
           </button>
-        )}
-      </div>
+        </div>
+      ) : null}
 
       {privilegedModal?.isOpen ? (
-        <div className={styles.modalOverlay}>
-          <div className={styles.modalBox}>
+        <dialog ref={exceptionDialog} className={`${styles.modalBox} ${styles.exceptionDialog}`} aria-labelledby="exception-title" onClose={() => setPrivilegedModal(null)}>
             <div className={styles.modalHeader}>
-              <h3 style={{ display: "flex", alignItems: "center", gap: 8, color: "#b91c1c" }}>
-                <ShieldCheck size={20} /> Xuất Final với quyền Trưởng bộ môn (Ghi đè)
+              <h3 id="exception-title" style={{ display: "flex", alignItems: "center", gap: 8, color: "#b91c1c" }}>
+                <ShieldCheck size={20} /> Xin xuất đặc cách
               </h3>
-              <button type="button" className={styles.editIcon} onClick={() => setPrivilegedModal(null)}>
+              <button type="button" className={styles.editIcon} aria-label="Đóng yêu cầu xuất đặc cách" onClick={() => exceptionDialog.current?.close()}>
                 <X size={18} />
               </button>
             </div>
@@ -4079,8 +3958,8 @@ function PublishView({ metrics, problems, semesterId, resultStale, staleReasons,
               <div className={styles.hitlLockCallout}>
                 <strong>Cảnh báo xuất file chính thức chưa hoàn tất 100%:</strong>
                 <p>
-                  Hiện tại vẫn còn <strong>{metrics.unassigned_classes} TeachingGroup chưa được phân công</strong>.
-                  Theo quy định thông thường, file Final yêu cầu 100% lớp học phần phải có giảng viên.
+                  Hiện tại vẫn còn <strong>{metrics.unassigned_classes} lớp học phần chưa được phân công</strong>.
+                  Thông thường, bản chính thức yêu cầu mọi lớp học phần đã có giảng viên.
                   Bạn đang sử dụng quyền Trưởng bộ môn để phê duyệt xuất phương án đặc cách.
                 </p>
               </div>
@@ -4103,7 +3982,7 @@ function PublishView({ metrics, problems, semesterId, resultStale, staleReasons,
               </label>
             </div>
             <div className={styles.modalFooter}>
-              <button type="button" className={styles.secondaryButton} onClick={() => setPrivilegedModal(null)}>
+              <button type="button" className={styles.secondaryButton} onClick={() => exceptionDialog.current?.close()}>
                 Hủy bỏ
               </button>
               <DownloadLink
@@ -4111,13 +3990,12 @@ function PublishView({ metrics, problems, semesterId, resultStale, staleReasons,
                 style={{ background: "#dc2626", borderColor: "#dc2626", pointerEvents: (!privilegedModal.confirmedCheckbox || privilegedModal.reason.trim().length < 5) ? "none" : "auto", opacity: (!privilegedModal.confirmedCheckbox || privilegedModal.reason.trim().length < 5) ? 0.5 : 1 }}
                 href={api.exportPostUrl(semesterId ?? undefined)}
               post={{ mode: "final", export_type: "detailed", allow_unassigned_override: true, override_reason: privilegedModal.reason }}
-                onDone={() => setPrivilegedModal(null)}
+                onDone={() => exceptionDialog.current?.close()}
               >
-                <Download size={16} /> Xác nhận & Xuất Final Excel
+                <Download size={16} /> Xác nhận và tải bản đặc cách
               </DownloadLink>
             </div>
-          </div>
-        </div>
+        </dialog>
       ) : null}
 
       <p style={{ marginTop: "1rem", color: "var(--color-text-muted)", fontSize: "0.82rem" }}>

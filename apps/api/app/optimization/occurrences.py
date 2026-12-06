@@ -72,8 +72,13 @@ def meetings_overlap(left, right, semester=None) -> bool:
     if left.weekday != right.weekday or left.end_period < right.start_period or right.end_period < left.start_period:
         return False
     if semester is not None and semester.start_date:
-        return bool({d for _, d in meeting_occurrences(left, semester)} &
-                    {d for _, d in meeting_occurrences(right, semester)})
+        left_dates = {d for _, d in meeting_occurrences(left, semester)}
+        right_dates = {d for _, d in meeting_occurrences(right, semester)}
+        if left_dates and right_dates:
+            return bool(left_dates & right_dates)
+        # Imported week masks can use a different calendar anchor from the
+        # operator-entered semester start. An empty derived date set must not
+        # turn two visibly overlapping classes into a safe double booking.
     if not set(left.active_weeks or []) & set(right.active_weeks or []):
         return False
     return not ((left.start_date and right.end_date and left.start_date > right.end_date) or

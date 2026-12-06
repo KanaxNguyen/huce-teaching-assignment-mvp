@@ -269,6 +269,8 @@ def parse_schedule(path: Path) -> ScheduleParseResult:
         stt, course_code, course_name, class_code = padded[:4]
         if not clean_text(stt) and not any(clean_text(v) for v in padded[:4]):
             continue
+        if clean_text(stt).casefold().startswith("nguồn cấu trúc:") and not any(clean_text(v) for v in padded[1:]):
+            continue
         if not clean_code(course_code) or not clean_text(course_name) or not clean_code(class_code):
             if any(clean_text(v) for v in padded[:4]):
                 rejected += 1

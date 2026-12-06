@@ -17,8 +17,8 @@ it('shows candidates without activating and requires reviewed confirmation', asy
   render(<SourceAuthorityPanel semesterId={1} refreshKey={null} />);
   await screen.findByText('candidate.xlsx');
   expect(api.activateSource).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', {name: 'Đối chiếu / Compare'}));
-  const activate = await screen.findByRole('button', {name: 'Xác nhận kích hoạt / Activate'});
+  fireEvent.click(screen.getByRole('button', {name: 'Đối chiếu'}));
+  const activate = await screen.findByRole('button', {name: 'Kích hoạt nguồn'});
   expect(activate).toBeDisabled();
   fireEvent.click(screen.getByRole('checkbox'));
   expect(activate).toBeEnabled();
@@ -29,18 +29,18 @@ it('reference sources have no implicit schedule activation action', async () => 
   vi.mocked(api.sources).mockResolvedValue({sources: [{...source, source_type: 'HISTORICAL'}], issues: []} as never);
   render(<SourceAuthorityPanel semesterId={1} refreshKey={null} />);
   await screen.findByText('candidate.xlsx');
-  expect(screen.queryByRole('button', {name: 'Đối chiếu / Compare'})).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', {name: 'Đối chiếu'})).not.toBeInTheDocument();
   expect(screen.getByText('Chỉ tham chiếu')).toBeInTheDocument();
 });
 it('lists affected locks and activates fixed imports only after explicit selection and review', async () => {
   vi.mocked(api.previewSource).mockResolvedValue({source_id:9,source_type:'CURRENT_SCHEDULE',filename:'candidate.xlsx',preview_token:'receipt',can_activate:true,diff:{counts:{ADDED:1}},diagnostics:[],consequences:[],lock_impact:[{class_id:1,class_code:'QA1',course_code:'QA101',lecturer_id:7,effect:'ARCHIVED_NOT_TRANSFERRED'}]} as never);
   render(<SourceAuthorityPanel semesterId={1} refreshKey={null} />);
-  fireEvent.click(await screen.findByRole('button',{name:'Đối chiếu / Compare'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Đối chiếu'}));
   expect(await screen.findByRole('status')).toHaveTextContent('QA1 · QA101 · giảng viên #7');
   const select=screen.getByRole('combobox',{name:/^Phân công có sẵn trong nguồn/});
   expect(select).toHaveValue('unlocked');
   fireEvent.change(select,{target:{value:'locked'}});
-  const activate=screen.getByRole('button',{name:'Xác nhận kích hoạt / Activate'});
+  const activate=screen.getByRole('button',{name:'Kích hoạt nguồn'});
   expect(activate).toBeDisabled();
   fireEvent.click(screen.getByRole('checkbox'));
   fireEvent.click(activate);
@@ -50,10 +50,10 @@ it('reports locked, merged and skipped classes after a fixed import', async () =
   vi.mocked(api.previewSource).mockResolvedValue({source_id:9,source_type:'CURRENT_SCHEDULE',filename:'candidate.xlsx',preview_token:'receipt',can_activate:true,diff:{counts:{ADDED:1}},diagnostics:[],consequences:[],imported_assignments:36} as never);
   vi.mocked(api.activateSource).mockResolvedValue({active:true,lock:{locked:34,confirmed_merges:['MG-001'],review_required:0,skipped:[{class_id:1,class_code:'69CLC1',blocking_reasons:['TIMETABLE_CONFLICT']}]}});
   render(<SourceAuthorityPanel semesterId={1} refreshKey={null} />);
-  fireEvent.click(await screen.findByRole('button',{name:'Đối chiếu / Compare'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Đối chiếu'}));
   fireEvent.change(await screen.findByRole('combobox',{name:/^Phân công có sẵn trong nguồn/}),{target:{value:'locked'}});
   fireEvent.click(screen.getByRole('checkbox'));
-  fireEvent.click(screen.getByRole('button',{name:'Xác nhận kích hoạt / Activate'}));
+  fireEvent.click(screen.getByRole('button',{name:'Kích hoạt nguồn'}));
   expect(await screen.findByText(/Đã khóa 34 phân công có sẵn, xác nhận 1 nhóm lớp ghép/)).toBeInTheDocument();
   expect(screen.getByText(/1 lớp chưa khóa được.*69CLC1 \(cùng giảng viên trùng giờ/)).toBeInTheDocument();
 });
@@ -62,7 +62,7 @@ it('keeps source selection available if the separate lecturer request fails', as
   render(<SourceAuthorityPanel semesterId={1} refreshKey={null} />);
   await screen.findByText('candidate.xlsx');
   expect(screen.queryByText('Failed to fetch')).not.toBeInTheDocument();
-  expect(screen.getByRole('button', {name: 'Đối chiếu / Compare'})).toBeEnabled();
+  expect(screen.getByRole('button', {name: 'Đối chiếu'})).toBeEnabled();
 });
 it('shows an actionable source API error instead of a raw network exception', async () => {
   vi.mocked(api.sources).mockRejectedValue(new Error('Không kết nối được máy chủ HUCE. Kiểm tra backend và thử tải lại dữ liệu.'));

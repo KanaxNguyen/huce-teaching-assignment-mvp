@@ -95,15 +95,21 @@ def _slot_match(session, target: dict, semester: Semester | None = None) -> bool
                     has_valid_week = True
                     break
                 if not has_valid_week:
-                    continue
+                    from app.optimization.occurrences import meeting_occurrences
+                    # A mask whose semester-derived dates are all outside its
+                    # own imported date bounds has an inconsistent anchor.
+                    # Keep a date-overlapping hard rule effective in that case.
+                    if meeting_occurrences(session, semester):
+                        continue
         return True
     return False
 
 
 def _normalized_type(value: str) -> str:
     return {
-        "available": "PREFERRED", "prefer_period": "PREFERRED", "avoid": "AVOID_PERIOD",
+        "available": "PREFERRED", "prefer_period": "PREFERRED", "preferred_period": "PREFERRED", "avoid": "AVOID_PERIOD",
         "unavailable": "UNAVAILABLE", "busy_event": "BUSY_EVENT", "seminar": "BUSY_EVENT",
+        "seminar_commitment": "BUSY_EVENT",
         "min_free_morning_per_week": "MIN_FREE_MORNING_PER_WEEK",
         "prefer_consecutive_periods": "PREFER_CONSECUTIVE_PERIODS",
         "compact_schedule": "PREFER_CONSECUTIVE_PERIODS",
@@ -194,7 +200,10 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
 
     forbidden_caps = {
         (c.course_id, c.lecturer_id)
-        for c in db.scalars(select(LecturerCourseCapability).where(LecturerCourseCapability.allowed.is_(False))).all()
+        for c in db.scalars(select(LecturerCourseCapability).where(
+            LecturerCourseCapability.allowed.is_(False),
+            or_(LecturerCourseCapability.source.is_(None), LecturerCourseCapability.source != "HYPOTHETICAL_ALL"),
+        )).all()
     }
 
     # Capability equivalence bridging:
@@ -279,20 +288,57 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
 
     model_started = time.perf_counter()
     model = cp_model.CpModel()
+    active_lecturers = [lecturer for lecturer in lecturers if participation_reason(db, lecturer, semester_id) is None]
+    active_ids = {lecturer.id for lecturer in active_lecturers}
     participating_ids = {
-        lecturer.id for lecturer in lecturers
-        if (
-            semester.department_id is None
-            or lecturer.department_id is None
-            or lecturer.department_id == semester.department_id
-        )
-        and participation_reason(db, lecturer, semester_id) is None
+        lecturer.id for lecturer in active_lecturers
+        if semester.department_id is None or lecturer.department_id in {None, semester.department_id}
     }
-    base_candidates = {
-        group.id: (eligible_teachers(group, capabilities, policy) & participating_ids)
-        - {lid for (cid, lid) in forbidden_caps if cid == group.course_id}
-        for group in classes
-    }
+    eligible_ids = {group.id: eligible_teachers(group, capabilities, policy) for group in classes}
+    base_candidates = {group.id: eligible_ids[group.id] & participating_ids for group in classes}
+    for group in classes:
+        base_candidates[group.id] -= {lid for course_id, lid in forbidden_caps if course_id == group.course_id}
+
+    # Only the rules named in the decision may be bypassed on its locked pair.
+    from app.services.assignment_state import approved_override_rules
+    override_context = None
+    if any(group.locked_assignment and group.assignment_source == "MANUAL_OVERRIDE" for group in classes):
+        from app.services.manual_assignment import assignment_check_context, check_assignment_change
+        override_context = assignment_check_context(db, semester_id)
+        # Unlocked assignments remain movable. Validate the audited locks only
+        # against other locks, then let CP-SAT rearrange every unlocked class.
+        override_context["state"] = {
+            group.id: (group.assigned_lecturer_id, group.assignment_source, True)
+            for group in classes if group.locked_assignment and group.assigned_lecturer_id is not None
+        }
+    approvals = approved_override_rules(db, semester_id, context=override_context)
+    if override_context is not None:
+        for group in classes:
+            if not (group.locked_assignment and group.assignment_source == "MANUAL_OVERRIDE" and group.assigned_lecturer_id):
+                continue
+            checked = check_assignment_change(db, semester_id, group.id, group.assigned_lecturer_id,
+                                              context=override_context)
+            unapproved = sorted(set(checked["blocking_reasons"]) - approvals.get(
+                (group.id, group.assigned_lecturer_id), frozenset()))
+            if unapproved:
+                run = OptimizationRun(semester_id=semester_id, **context, status="blocked", summary={
+                    "code": "LOCKED_ASSIGNMENT_INVALID", "class_id": group.id,
+                    "blocking_reasons": unapproved, "unsupported_constraints": unsupported,
+                })
+                db.add(run); db.commit(); return run
+    override_pairs = set()
+    for group in classes:
+        lecturer_id = group.assigned_lecturer_id
+        pair = (group.id, lecturer_id)
+        rules = approvals.get(pair, frozenset())
+        if not (group.locked_assignment and group.assignment_source == "MANUAL_OVERRIDE" and rules
+                and lecturer_id in active_ids and (group.course_id, lecturer_id) not in forbidden_caps):
+            continue
+        if lecturer_id not in participating_ids and "LECTURER_DEPARTMENT_MISMATCH" not in rules:
+            continue
+        if lecturer_id not in eligible_ids[group.id] and "COURSE_CAPABILITY_MISSING" not in rules:
+            continue
+        override_pairs.add(pair)
 
     groups_with_zero = sum(1 for gid, cands in base_candidates.items() if len(cands) == 0)
     groups_with_one = sum(1 for gid, cands in base_candidates.items() if len(cands) == 1)
@@ -302,7 +348,7 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
     dept_id = semester.department_id if semester else None
     course_cnt = len({g.course_id for g in classes})
 
-    if len(classes) > 0 and groups_with_zero == len(classes):
+    if classes and groups_with_zero == len(classes) and not override_pairs:
         unassigned_items = []
         for g in classes:
             c_caps = capabilities.get(g.course_id, [])
@@ -375,7 +421,8 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
         if kind not in {"UNAVAILABLE", "PREFERRED", "BUSY_EVENT", "AVOID_PERIOD", "PREFERRED_DAYS", "AVOID_DAYS"} or not constraint.lecturer_id:
             continue
         for group in classes:
-            if constraint.lecturer_id not in candidates[group.id]:
+            pair = (group.id, constraint.lecturer_id)
+            if constraint.lecturer_id not in candidates[group.id] and pair not in override_pairs:
                 continue
             matches = [_slot_match(session, constraint.target, semester) for session in group.sessions]
             if kind in {"PREFERRED_DAYS", "AVOID_DAYS"}:
@@ -384,7 +431,11 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
             if kind in {"UNAVAILABLE", "BUSY_EVENT", "AVOID_PERIOD", "AVOID_DAYS"} and any(matches):
                 if constraint.hardness == "hard":
                     candidates[group.id].discard(constraint.lecturer_id)
-                    reasons[group.id].append({"lecturer_id": constraint.lecturer_id, "reason": "HARD_AVAILABILITY_CONFLICT"})
+                    is_seminar = constraint.constraint_type.casefold() in {"seminar", "seminar_commitment"} or (
+                        kind == "BUSY_EVENT" and (constraint.target or {}).get("context_type") == "SEMINAR"
+                    )
+                    reason = "HARD_SEMINAR_CONFLICT" if is_seminar else "HARD_AVAILABILITY_CONFLICT"
+                    reasons[group.id].append({"lecturer_id": constraint.lecturer_id, "reason": reason})
                 elif _weight(constraint):
                     penalty = int(_weight(constraint) * 0.6) if kind in {"AVOID_PERIOD", "AVOID_DAYS"} else _weight(constraint)
                     if penalty > 0:
@@ -396,13 +447,12 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
                 elif _weight(constraint):
                     soft_terms.append((_weight(constraint), (group.id, constraint.lecturer_id)))
 
-    # An approved, audited exception (MANUAL_OVERRIDE + lock) deliberately bends a
-    # capability/availability rule; honour it instead of rejecting the whole run.
-    # Physical clashes stay impossible through the no-overlap constraints below.
-    override_pairs = {(group.id, group.assigned_lecturer_id) for group in classes
-                      if group.locked_assignment and group.assigned_lecturer_id and group.assignment_source == "MANUAL_OVERRIDE"}
     for class_id, lecturer_id in override_pairs:
-        candidates[class_id].add(lecturer_id)
+        availability_rules = {reason["reason"] for reason in reasons[class_id]
+                              if reason.get("lecturer_id") == lecturer_id
+                              and reason["reason"] in {"HARD_AVAILABILITY_CONFLICT", "HARD_PREFERENCE_CONFLICT", "HARD_SEMINAR_CONFLICT"}}
+        if availability_rules <= approvals[class_id, lecturer_id]:
+            candidates[class_id].add(lecturer_id)
 
     x = {(group.id, lecturer_id): model.new_bool_var(f"x_{group.id}_{lecturer_id}") for group in classes for lecturer_id in candidates[group.id]}
     for group in classes:
@@ -531,7 +581,13 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
         elif kind in {"REQUIRED_ASSIGNMENT", "FORBIDDEN_ASSIGNMENT"}:
             class_id = target.get("class_id")
             course_id = target.get("course_id")
-            class_ids = [class_id] if isinstance(class_id, int) else [group.id for group in classes if kind == "FORBIDDEN_ASSIGNMENT" and group.course_id == course_id]
+            class_ids = [class_id] if isinstance(class_id, int) else [
+                group.id for group in classes if kind == "FORBIDDEN_ASSIGNMENT" and (
+                    group.course_id == course_id or (
+                        target.get("course_code") is not None and group.course.code == target["course_code"]
+                    )
+                )
+            ]
             if not lecturer_id or not class_ids or any(item not in {g.id for g in classes} for item in class_ids): invalid_constraints.append(constraint.id); continue
             if kind == "REQUIRED_ASSIGNMENT" and any((item, lecturer_id) not in x for item in class_ids): invalid_constraints.append(constraint.id); continue
             wanted = 1 if kind == "REQUIRED_ASSIGNMENT" else 0
@@ -540,7 +596,8 @@ def _solve(db: Session, time_limit_seconds: int = 30, confirm_merged: bool = Fal
                 if (scoped_class_id, lecturer_id) not in x:
                     continue
                 # The audited override is the approved exception to this rule.
-                if not wanted and (scoped_class_id, lecturer_id) in override_pairs:
+                if (not wanted and (scoped_class_id, lecturer_id) in override_pairs
+                        and "FORBIDDEN_ASSIGNMENT" in approvals[scoped_class_id, lecturer_id]):
                     continue
                 if constraint.hardness == "hard":
                     model.add(x[scoped_class_id, lecturer_id] == wanted)

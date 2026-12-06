@@ -38,6 +38,7 @@ typing_extensions==4.16.0
 typing-inspection==0.4.4
 urllib3==2.7.0
 uvicorn==0.52.4
+vercel-blob==0.5.1
 uvloop==0.22.1
 watchfiles==1.2.0
 websockets==17.1

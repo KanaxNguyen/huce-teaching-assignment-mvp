@@ -151,7 +151,7 @@ export type Workload = { lecturer_id: number; lecturer: string; teaching_groups:
 
 export type MergeCandidate = { kind: "FULL" | "PARTIAL"; id: string; status: string; classes: Array<{ id: number; class_code: string; course: string }>; matched_meetings: number; different_meetings: number; review_only?: boolean; meeting_details?: unknown };
 
-export type RunDiff = { run_id: number; previous_run_id: number | null; assigned: number; unassigned: number; changed_assignments: number; changes: Array<{ class_id: number; class_code: string; before_lecturer: string | null; after_lecturer: string | null; source: string | null; locked: boolean }>; new_problems: number; resolved_problems: number };
+export type RunDiff = { run_id: number; previous_run_id: number | null; historical?: boolean; unchanged_assignments?: Array<{ class_id: number; class_code: string; lecturer: string | null }>; unassigned_classes?: Array<{ class_id: number; class_code: string }>; assigned: number; unassigned: number; changed_assignments: number; changes: Array<{ class_id: number; class_code: string; before_lecturer: string | null; after_lecturer: string | null; source: string | null; locked: boolean }>; new_problems: number; resolved_problems: number };
 
 export type Seminar = { id: number; name: string; chair_name: string; members: number[]; alternatives: Array<Record<string, unknown>>; slots?: Array<Record<string, unknown>>; weight: number; hardness: "hard" | "soft" };
 
@@ -265,6 +265,7 @@ export type LecturerReviewResponse = {
   blockers_count: number;
   blockers: string[];
   items: LecturerReviewItem[];
+  courses?: Array<{ id: number; code: string; name: string }>;
 };
 
 export type LecturerImportPreviewRow = {
@@ -281,6 +282,13 @@ export type LecturerImportPreviewRow = {
   matched_lecturer_id?: number | null;
   issues: string[];
 };
+
+export type CapabilityImpact = {
+  affected_locked_classes: Array<{ id: number; class_code: string; course_code: string; semester_id: number; semester_name: string }>;
+  impact_token: string;
+};
+
+export type ScenarioMergePreview = { preview_token: string; preview_class_id: number };
 
 export type LecturerImportPreview = {
   total_rows: number;
@@ -473,10 +481,12 @@ export type ScenarioOption = {
   note: string | null;
   merge_with_class_id?: number;
   merge_with_class_code?: string;
+  merge_class_ids?: number[];
+  requires_lecturer_consent?: boolean;
 };
 
 export type ResolutionScenario = {
-  key: "direct" | "swap" | "merge" | "consent" | "capability" | "borrow" | "escalate";
+  key: "direct" | "swap" | "merge" | "locked" | "consent" | "capability" | "borrow" | "escalate";
   level: number;
   authority: Omit<AuthorityLevel, "level">;
   title: string;
@@ -486,9 +496,14 @@ export type ResolutionScenario = {
 };
 
 export type ResolutionScenarios = {
+  preview_token: string;
   class: { id: number; class_code: string; course_code: string; course_name: string; credits: number; current_lecturer_id: number | null; sessions: Array<Pick<Session, "weekday" | "start_period" | "end_period" | "room" | "active_weeks">> };
   scenarios: ResolutionScenario[];
   recommended: ResolutionScenario["key"];
   why_blocked: Array<{ reason: string; lecturers: string[] }>;
+  qualified_conflicts?: Array<{
+    lecturer: string;
+    overlaps: Array<{ class_id: number; class_code: string; weekday: number; periods: string; overlapping_weeks: number[] }>;
+  }>;
   authority_ladder: AuthorityLevel[];
 };

@@ -1,4 +1,5 @@
-import type { SourceState, SourcePreview, SourceRole, SourceActivation,AssignmentCheck, AssignmentItem, Candidate, CandidateAnalysisItem, CapabilityReadiness, ClassItem, Constraint, DashboardMetrics, Lecturer, LecturerImportPreview, LecturerImportResult, LecturerReviewResponse, MergeCandidate, OptimizationResult, PreferenceDraft, Precheck, Problem, Readiness, ResolutionScenarios, RunDiff, Seminar, Semester, TemplateDetection, UnassignedDiagnosticItem, ValidationIssue, Workload } from "@/src/types/api";
+import type { SourceState, SourcePreview, SourceRole, SourceActivation,AssignmentCheck, AssignmentItem, Candidate, CandidateAnalysisItem, CapabilityReadiness, CapabilityImpact, ScenarioMergePreview, ClassItem, Constraint, DashboardMetrics, Lecturer, LecturerImportPreview, LecturerImportResult, LecturerReviewResponse, MergeCandidate, OptimizationResult, PreferenceDraft, Precheck, Problem, Readiness, ResolutionScenarios, RunDiff, Seminar, Semester, TemplateDetection, UnassignedDiagnosticItem, ValidationIssue, Workload } from "@/src/types/api";
+
 
 // Keep browser requests on the same origin in every environment. The BFF owns
 // the backend host and credentials, including during local development.
@@ -79,7 +80,7 @@ export const api = {
   workload: (semesterId: number) => request<Workload[]>(`/workload?semester_id=${semesterId}`),
   mergeCandidates: (semesterId: number) => request<MergeCandidate[]>(`/merge-candidates?semester_id=${semesterId}`),
   decideMerge: (mergedGroupId: string, confirmed: boolean, semesterId: number) => request<{ merged_group_id: string; confirmed: boolean }>(`/merged-groups?semester_id=${semesterId}`, { method: "PATCH", body: JSON.stringify({ merged_group_id: mergedGroupId, confirmed }) }),
-  mergeClasses: (classIds: number[], semesterId: number, mergedGroupId?: string) =>
+  mergeClasses: (classIds: number[], semesterId: number, mergedGroupId?: string, preview?: ScenarioMergePreview) =>
     request<{
       merged_group_id: string;
       confirmed: boolean;
@@ -88,7 +89,7 @@ export const api = {
       class_codes: string[];
     }>(`/classes/merge?semester_id=${semesterId}`, {
       method: "POST",
-      body: JSON.stringify({ class_ids: classIds, merged_group_id: mergedGroupId }),
+      body: JSON.stringify({ class_ids: classIds, merged_group_id: mergedGroupId, ...preview }),
     }),
   unmergeClasses: (classIds: number[], semesterId: number, mergedGroupId?: string) =>
     request<{
@@ -151,7 +152,7 @@ export const api = {
     request<{ id: number }>(`/constraints/${id}${semesterId ? `?semester_id=${semesterId}` : ""}`, { method: "DELETE" }),
   precheck: (semesterId: number) => request<Precheck>(`/optimization/precheck?semester_id=${semesterId}`),
   scenarios: (classId: number, semesterId: number) => request<ResolutionScenarios>(`/classes/${classId}/scenarios?semester_id=${semesterId}`),
-  applyScenario: (classId: number, semesterId: number, payload: { scenario: string; lecturer_id?: number; reason?: string; approver?: string; lock?: boolean }) =>
+  applyScenario: (classId: number, semesterId: number, payload: { scenario: string; lecturer_id?: number; reason?: string; approver?: string; lock?: boolean; moves?: [number, number][]; preview_token?: string; lecturer_consent?: boolean }) =>
     request<{ applied: boolean }>(`/classes/${classId}/scenarios/apply?semester_id=${semesterId}`, { method: "POST", body: JSON.stringify(payload) }),
   optimize: (confirmMerged: boolean, semesterId?: number) =>
     request<OptimizationResult>(`/optimization/run${semesterId ? `?semester_id=${semesterId}` : ""}`, {
@@ -159,10 +160,21 @@ export const api = {
       body: JSON.stringify({ time_limit_seconds: 30, confirm_merged_suggestions: confirmMerged }),
     }),
   runDiff: (runId: number, semesterId: number) => request<RunDiff>(`/optimization/runs/${runId}/diff?semester_id=${semesterId}`),
-  runs: (semesterId: number) => request<Array<{ id: number; status: string; score: number | null; summary: Record<string, unknown>; created_at: string }>>(`/optimization/runs?semester_id=${semesterId}`),
+  runs: (semesterId: number) => request<Array<{ id: number; status: string; score: number | null; summary: Record<string, unknown>; created_at: string; hidden: boolean; can_hide: boolean }>>(`/optimization/runs?semester_id=${semesterId}`),
+  setRunHistoryVisibility: (runId: number, semesterId: number, hidden: boolean) =>
+    request<{ id: number; hidden: boolean }>(`/optimization/runs/${runId}/history-visibility?semester_id=${semesterId}`, {
+      method: "PUT",
+      body: JSON.stringify({ hidden }),
+    }),
   seminars: (semesterId: number) => request<Seminar[]>(`/seminars?semester_id=${semesterId}`),
   createSeminar: (payload: Record<string, unknown>, semesterId: number) => request<{ id: number }>(`/seminars?semester_id=${semesterId}`, { method: "POST", body: JSON.stringify(payload) }),
   resolveAlias: (lecturerId: number, alias: string, semesterId: number) => request<{ resolved: boolean }>(`/lecturers/${lecturerId}/aliases?semester_id=${semesterId}`, { method: "POST", body: JSON.stringify({ alias }) }),
+  capabilityImpact: (lecturerId: number, courseId: number) => request<CapabilityImpact>(`/lecturers/${lecturerId}/capabilities/impact?course_id=${courseId}`),
+  saveLecturerCapability: (lecturerId: number, courseId: number, allowed: boolean, review?: { actor: string; impact_token?: string; confirm_locked_impact?: boolean }) =>
+    request<{ saved: boolean }>(`/lecturers/${lecturerId}/capabilities`, {
+      method: "PUT",
+      body: JSON.stringify({ course_id: courseId, allowed, confirmed: true, ...review }),
+    }),
   lecturerReview: (semesterId: number) => request<LecturerReviewResponse>(`/lecturers/review?semester_id=${semesterId}`),
   createLecturer: (payload: Record<string, unknown>, semesterId: number) =>
     request<{ id: number; message: string }>(`/lecturers?semester_id=${semesterId}`, { method: "POST", body: JSON.stringify(payload) }),

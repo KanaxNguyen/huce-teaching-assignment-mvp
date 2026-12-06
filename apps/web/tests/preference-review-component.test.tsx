@@ -30,6 +30,8 @@ describe('actual PreferenceReview component',()=>{
     const confirmed={...row,status:'CONFIRMED' as const,needs_review:false};
     view.rerender(<PreferenceReview {...p} drafts={[confirmed]}/>);
     expect(screen.getByRole('button',{name:'Đã xác nhận (1)'})).toBeInTheDocument();
+    expect(screen.queryByRole('article')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button',{name:'Đã xác nhận (1)'}));
     expect(screen.getAllByRole('article')).toHaveLength(1);
     fireEvent.change(screen.getByLabelText('Tiết'),{target:{value:'7-9'}});
     await waitFor(()=>expect(screen.getByRole('button',{name:/^Xác nhận$/})).toBeEnabled());
@@ -37,7 +39,8 @@ describe('actual PreferenceReview component',()=>{
     expect(p.onSave).toHaveBeenLastCalledWith(confirmed,expect.objectContaining({periods:[7,8,9]}));
     view.rerender(<PreferenceReview {...p} drafts={[{...confirmed,status:'NEEDS_REVIEW',needs_review:true,periods:[7,8,9]}]}/>);
     expect(screen.getByRole('button',{name:'Cần xác nhận (1)'})).toBeInTheDocument();
-    expect(screen.getByRole('button',{name:'Áp dụng đã xác nhận (0)'})).toBeDisabled();
+    fireEvent.click(screen.getByRole('button',{name:'Cần xác nhận (1)'}));
+    expect(screen.getByRole('button',{name:'Đưa 0 nguyện vọng vào phân công'})).toBeDisabled();
     expect(screen.getAllByRole('article')).toHaveLength(1);
   });
 
@@ -54,6 +57,8 @@ describe('actual PreferenceReview component',()=>{
     const p=props(rows);const view=render(<PreferenceReview {...p}/>);
     expect(screen.getByRole('button',{name:'Cần xác nhận (1)'})).toBeInTheDocument();
     expect(screen.getByRole('button',{name:'Đã từ chối (1)'})).toBeInTheDocument();
+    expect(screen.queryByText('Rejected source')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button',{name:'Đã từ chối (1)'}));
     const rejected=screen.getByText('Rejected source').closest('article')!;
     expect(within(rejected).getByText('Đã từ chối')).toBeInTheDocument();
     expect(within(rejected).getByText('Không phù hợp')).toBeInTheDocument();
@@ -72,11 +77,11 @@ describe('actual PreferenceReview component',()=>{
   it('keeps stable status order under lecturer and excludes rejected from apply action',()=>{
     const rows=[draft(5,'REJECTED','Rejected first'),draft(3,'CONFIRMED','Confirmed first'),draft(2,'DRAFT','Action first'),draft(4,'DRAFT','Action second'),draft(6,'REJECTED','Rejected second')];
     const p=props(rows);render(<PreferenceReview {...p}/>);
-    fireEvent.click(screen.getByRole('button',{name:'Theo giảng viên'}));
-    fireEvent.change(screen.getByRole('combobox',{name:'Chọn giảng viên'}),{target:{value:'7'}});
+    fireEvent.click(screen.getByRole('button',{name:'Tất cả (5)'}));
+    fireEvent.change(screen.getByRole('combobox',{name:'Lọc theo giảng viên'}),{target:{value:'7'}});
     const order=Array.from(document.querySelectorAll('article')).map(a=>a.querySelector('.preferenceCopy p')?.textContent ?? a.querySelector('p')?.textContent);
     expect(order).toEqual(['Action first','Action second','Confirmed first','Rejected first','Rejected second']);
-    fireEvent.click(screen.getByRole('button',{name:'Áp dụng đã xác nhận (1)'}));
+    fireEvent.click(screen.getByRole('button',{name:'Đưa 1 nguyện vọng vào phân công'}));
     expect(p.onApply).toHaveBeenCalledWith([3]);
   });
 

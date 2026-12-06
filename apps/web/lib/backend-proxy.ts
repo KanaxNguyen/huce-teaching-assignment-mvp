@@ -45,6 +45,10 @@ export async function proxyToBackend(request: Request, segments: string[], env: 
   }
   headers.set("x-internal-api-key", config.INTERNAL_API_TOKEN);
   if (config.HF_TOKEN) headers.set("authorization", `Bearer ${config.HF_TOKEN}`);
+  const oidcToken = request.headers.get("x-vercel-oidc-token");
+  if (oidcToken && target.protocol === "https:" && target.hostname.endsWith(".vercel.app")) {
+    headers.set("x-vercel-trusted-oidc-idp-token", oidcToken);
+  }
 
   const body = ["GET", "HEAD"].includes(request.method) ? undefined : await request.arrayBuffer();
   const budget = Number(config.BACKEND_WAKE_BUDGET_MS ?? 20000);
@@ -65,6 +69,14 @@ export async function proxyToBackend(request: Request, segments: string[], env: 
     }
     await sleep(delay);
     delay = Math.min(delay * 1.5, 5000);
+  }
+
+  if (upstream.status === 404 && upstream.headers.get("content-type")?.includes("application/json")) {
+    const error = await upstream.clone().json().catch(() => null);
+    if (error?.message === "Application not found") {
+      await upstream.body?.cancel();
+      return json("Máy chủ phân công HUCE chưa hoạt động tại địa chỉ đã cấu hình. Cần cập nhật kết nối backend trước khi tiếp tục.", 503);
+    }
   }
 
   const responseHeaders = new Headers();

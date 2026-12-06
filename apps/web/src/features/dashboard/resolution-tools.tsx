@@ -4,7 +4,7 @@ import { AlertTriangle, ArrowRight, Check, GripVertical, LoaderCircle, Lock, Sea
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "@/src/services/api";
-import type { CandidateAnalysisItem, ClassItem, Lecturer, Precheck, ResolutionScenario, ResolutionScenarios, ScenarioOption } from "@/src/types/api";
+import type { CandidateAnalysisItem, ClassItem, Lecturer, Precheck, ResolutionScenario, ResolutionScenarios, ScenarioMergePreview, ScenarioOption } from "@/src/types/api";
 
 import styles from "./resolution-tools.module.css";
 
@@ -12,6 +12,34 @@ const DAYS = [2, 3, 4, 5, 6, 7, 8];
 const BLOCKS: Array<[number, number, string]> = [[1, 3, "Ca 1"], [4, 6, "Ca 2"], [7, 9, "Ca 3"], [10, 12, "Ca 4"], [13, 15, "Ca 5"]];
 const dayLabel = (day: number) => (day === 8 ? "CN" : `T${day}`);
 const blockOf = (start: number, end: number) => BLOCKS.flatMap(([from, to], index) => (start <= to && end >= from ? [index] : []));
+const fullDay = (day: number) => (day === 8 ? "Chủ nhật" : `Thứ ${day}`);
+
+type ScheduleConflict = NonNullable<ResolutionScenarios["qualified_conflicts"]>[number]["overlaps"][number];
+
+function conflictText(conflict: ScheduleConflict) {
+  const weeks = conflict.overlapping_weeks.length ? `, tuần ${conflict.overlapping_weeks.join(", ")}` : "";
+  return `${conflict.class_code} · ${fullDay(conflict.weekday)} tiết ${conflict.periods}${weeks}`;
+}
+
+function draftEscalation(data: ResolutionScenarios) {
+  const group = data.class;
+  const conflicts = (data.qualified_conflicts ?? []).slice(0, 2).map((item) =>
+    `${item.lecturer} trùng lịch với ${item.overlaps.slice(0, 4).map(conflictText).join(" | ")}`);
+  const otherReasons = data.why_blocked.slice(0, 3).map((item) => `${item.lecturers.length} giảng viên ${item.reason}`);
+  const schedule = group.sessions.slice(0, 6).map((session) => {
+    const weeks = session.active_weeks.length ? `, tuần ${session.active_weeks.join(", ")}` : "";
+    const room = session.room ? `, phòng ${session.room}` : "";
+    return `${fullDay(session.weekday)} tiết ${session.start_period}–${session.end_period}${weeks}${room}`;
+  });
+  if (group.sessions.length > 6) schedule.push("Các buổi còn lại theo thời khóa biểu của lớp.");
+  const reason = conflicts.length ? conflicts.join(". ") : otherReasons.join(", ");
+  return [
+    `Kính gửi Phòng Đào tạo. Đề nghị hỗ trợ lớp ${group.class_code}, môn ${group.course_name} (${group.course_code}).`,
+    schedule.length ? `Lịch hiện tại: ${schedule.join(" | ").slice(0, 720)}.` : "",
+    reason ? `Vướng mắc: ${reason.slice(0, 640)}.` : "",
+    "Đề nghị rà soát giờ và phòng của các buổi trùng để bố trí ca phù hợp, hoặc bổ sung giảng viên đã được xác nhận đủ năng lực. Xin xác nhận phương án để bộ môn chạy lại phân công.",
+  ].filter(Boolean).join("\n\n");
+}
 
 /* ------------------------------------------------------------------ */
 /* Pre-solve check: proven problems + a weekday × period heatmap        */
@@ -92,19 +120,26 @@ export function ScenarioDialog({ classId, semesterId, focusLecturerId, onClose, 
   focusLecturerId?: number | null;
   onClose: () => void;
   onApplied: (message: string) => void;
-  onMerge: (classIds: number[]) => Promise<unknown> | void;
+  onMerge: (classIds: number[], preview: ScenarioMergePreview) => Promise<unknown> | void;
 }) {
   const [data, setData] = useState<ResolutionScenarios | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<{ scenario: ResolutionScenario; option: ScenarioOption | null } | null>(null);
+  const [reloadVersion, setReloadVersion] = useState(0);
   const [approver, setApprover] = useState("");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
+  const [lecturerConsent, setLecturerConsent] = useState(false);
+  const [lockSwap, setLockSwap] = useState(true);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const busyRef = useRef(false);
+  const closeRef = useRef(onClose);
+  useEffect(() => { closeRef.current = onClose; }, [onClose]);
 
   useEffect(() => {
     let current = true;
     setData(null); setError(null); setSelected(null);
+    setLecturerConsent(false); setApprover(""); setReason(""); setLockSwap(true);
     api.scenarios(classId, semesterId)
       .then((result) => {
         if (!current) return;
@@ -114,57 +149,101 @@ export function ScenarioDialog({ classId, semesterId, focusLecturerId, onClose, 
           ? result.scenarios.flatMap((scenario) => scenario.options.filter((option) => option.lecturer_id === focusLecturerId).map((option) => ({ scenario, option })))[0]
           : undefined;
         const recommended = result.scenarios.find((scenario) => scenario.key === result.recommended);
-        setSelected(focused ?? (recommended ? { scenario: recommended, option: recommended.options[0] ?? null } : null));
+        // A dropped lecturer with no safe option must not silently select somebody else.
+        const choice = focusLecturerId && !focused ? null
+          : focused ?? (recommended ? { scenario: recommended, option: recommended.options[0] ?? null } : null);
+        setSelected(choice);
+        if (choice?.scenario.key === "escalate") setReason(draftEscalation(result));
       })
       .catch((reason: unknown) => { if (current) setError(reason instanceof Error ? reason.message : "Không tải được kịch bản."); });
     return () => { current = false; };
-  }, [classId, semesterId, focusLecturerId]);
+  }, [classId, semesterId, focusLecturerId, reloadVersion]);
 
   useEffect(() => {
-    dialogRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    dialog?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        if (!busyRef.current) closeRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !dialog) return;
+      const controls = Array.from(dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], summary, [tabindex]:not([tabindex="-1"])',
+      )).filter((control) => !control.hidden && getComputedStyle(control).display !== "none");
+      const first = controls[0]; const last = controls[controls.length - 1];
+      if (!first) { event.preventDefault(); dialog.focus(); return; }
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || active === dialog || !dialog.contains(active))) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && (active === last || active === dialog || !dialog.contains(active))) {
+        event.preventDefault(); first.focus();
+      }
+    };
+    const onFocus = (event: FocusEvent) => {
+      if (dialog && event.target instanceof Node && !dialog.contains(event.target)) dialog.focus();
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    document.addEventListener("focusin", onFocus);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocus);
+      if (trigger?.isConnected) trigger.focus();
+    };
+  }, []);
 
   const focusMissing = Boolean(focusLecturerId && data && !data.scenarios.some((scenario) => scenario.options.some((option) => option.lecturer_id === focusLecturerId)));
-  const needsApproval = Boolean(selected && selected.scenario.level >= 2);
-  const canApply = Boolean(selected && !busy && (selected.scenario.key === "escalate" || selected.option)
-    && (!needsApproval || (approver.trim() && reason.trim().length >= 5)));
+  const needsApproval = Boolean(selected && selected.scenario.key !== "escalate" && (selected.scenario.level >= 2 || selected.scenario.key === "locked"));
+  const needsLecturerConsent = Boolean(selected?.option && (selected.option.requires_lecturer_consent
+    ?? (selected.scenario.key === "consent" || selected.option.bends.some((bend) => /bận cứng|khung giờ khác|HARD_(AVAILABILITY|PREFERENCE)_CONFLICT/.test(bend)))));
+  const canApply = Boolean(selected && data?.preview_token && !busy && (selected.scenario.key === "escalate" ? reason.trim() : selected.option)
+    && (!needsApproval || (approver.trim() && reason.trim().length >= 5)) && (!needsLecturerConsent || lecturerConsent));
+  const dismiss = () => { if (!busyRef.current) onClose(); };
+  const choose = (scenario: ResolutionScenario, option: ScenarioOption | null) => {
+    setSelected({ scenario, option }); setLecturerConsent(false); setApprover("");
+    setReason(scenario.key === "escalate" && data ? draftEscalation(data) : "");
+  };
 
   async function apply() {
-    if (!selected || !canApply) return;
+    if (!selected || !canApply || !data?.preview_token) return;
+    const previewToken = data.preview_token;
+    busyRef.current = true;
     setBusy(true); setError(null);
     try {
       const { scenario, option } = selected;
       if (scenario.key === "merge" && option?.merge_with_class_id) {
-        await onMerge([classId, option.merge_with_class_id]);
+        await onMerge(option.merge_class_ids ?? [classId, option.merge_with_class_id], { preview_token: previewToken, preview_class_id: classId });
         onApplied(`Đã ghép ${data?.class.class_code} với ${option.merge_with_class_code}. Chạy lại phân công để áp dụng.`);
       } else {
-        await api.applyScenario(classId, semesterId, { scenario: scenario.key, lecturer_id: option?.lecturer_id, approver: approver.trim(), reason: reason.trim() });
+        await api.applyScenario(classId, semesterId, { scenario: scenario.key, lecturer_id: option?.lecturer_id, approver: approver.trim(), reason: reason.trim(),
+          preview_token: previewToken, lecturer_consent: lecturerConsent, lock: scenario.key === "swap" ? lockSwap : undefined,
+          moves: scenario.key === "swap" ? option?.moves.map((move) => [move.class_id, move.to_lecturer_id]) : undefined });
         onApplied(scenario.key === "escalate"
-          ? `Đã chuyển lớp ${data?.class.class_code} cho ${scenario.authority.approver} xử lý.`
+          ? `Đã ghi nhận đề nghị ${scenario.authority.approver} xử lý lớp ${data?.class.class_code}.`
           : `Đã giao ${data?.class.class_code} cho ${option?.lecturer_name} (${scenario.title.toLowerCase()}).`);
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Không áp dụng được kịch bản.");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
 
   return (
-    <div className={styles.overlay} onClick={onClose}>
-      <div className={styles.dialog} role="dialog" aria-modal="true" aria-label="Kịch bản xử lý lớp chưa phân" tabIndex={-1} ref={dialogRef} onClick={(event) => event.stopPropagation()}>
+    <div className={styles.overlay} onClick={dismiss}>
+      <div className={styles.dialog} role="dialog" aria-modal="true" aria-busy={busy} aria-label="Kịch bản xử lý lớp chưa phân" tabIndex={-1} ref={dialogRef} onClick={(event) => event.stopPropagation()}>
         <header className={styles.dialogHeader}>
           <div>
             <span className={styles.eyebrow}>KỊCH BẢN XỬ LÝ</span>
             <h3>{data ? `${data.class.class_code} · ${data.class.course_name}` : "Đang phân tích…"}</h3>
             {data ? <small>{data.class.sessions.map((s) => `${dayLabel(s.weekday)} tiết ${s.start_period}–${s.end_period}${s.room ? ` · ${s.room}` : ""}`).join(" · ")}</small> : null}
           </div>
-          <button type="button" className={styles.iconButton} aria-label="Đóng" onClick={onClose}><X size={18} /></button>
+          <button type="button" className={styles.iconButton} aria-label="Đóng" disabled={busy} onClick={dismiss}><X size={18} /></button>
         </header>
-        {error ? <p className={styles.errorLine} role="alert">{error}</p> : null}
+        {error ? <div className={styles.errorLine} role="alert">{error} <button type="button" disabled={busy} onClick={() => setReloadVersion((version) => version + 1)}>Tải lại phương án</button></div> : null}
         {!data && !error ? <div className={styles.loadingLine}><LoaderCircle size={16} className={styles.spin} />Đang thử từng giảng viên với mọi ràng buộc…</div> : null}
         {data ? (
           <div className={styles.dialogBody}>
@@ -175,9 +254,17 @@ export function ScenarioDialog({ classId, semesterId, focusLecturerId, onClose, 
                 </li>
               ))}
             </ol>
+            {data.qualified_conflicts?.length ? (
+              <div className={styles.conflictDetails}>
+                <strong>Giảng viên có năng lực đang trùng lịch</strong>
+                <ul>{data.qualified_conflicts.map((item) => (
+                  <li key={item.lecturer}><strong>{item.lecturer}</strong> trùng với {item.overlaps.map(conflictText).join(" | ")}</li>
+                ))}</ul>
+              </div>
+            ) : null}
             {data.why_blocked.length ? (
               <details className={styles.why}>
-                <summary>Vì sao solver không xếp được lớp này?</summary>
+                <summary>Các nguyên nhân khác khi kiểm tra ứng viên</summary>
                 <ul>{data.why_blocked.map((row) => <li key={row.reason}><strong>{row.lecturers.length} GV {row.reason}:</strong> {row.lecturers.slice(0, 8).join(", ")}{row.lecturers.length > 8 ? "…" : ""}</li>)}</ul>
               </details>
             ) : null}
@@ -187,15 +274,18 @@ export function ScenarioDialog({ classId, semesterId, focusLecturerId, onClose, 
                 <article key={scenario.key} className={`${styles.scenario} ${selected?.scenario.key === scenario.key ? styles.scenarioActive : ""}`}>
                   <header>
                     <span className={`${styles.levelBadge} ${styles[`level${scenario.level}`]}`}>Cấp {scenario.level}</span>
-                    <div><strong>{scenario.title}</strong><small>Phê duyệt: {scenario.authority.approver}</small></div>
+                    <div><strong>{scenario.title}</strong><small>{scenario.key === data.recommended ? "Phương án đề xuất. " : ""}Phụ trách: {scenario.authority.approver}</small></div>
                   </header>
                   <p>{scenario.summary}</p>
+                  {scenario.key === "capability" ? (
+                    <p>Chỉ phê duyệt sau khi Trưởng bộ môn xác nhận chuyên môn. Ngoại lệ chỉ áp dụng cho lớp và giảng viên đã chọn. Khi lịch hoặc ràng buộc liên quan thay đổi, cần xem lại phê duyệt.</p>
+                  ) : null}
                   {scenario.key === "escalate" ? (
-                    <button type="button" className={styles.optionButton} aria-pressed={selected?.scenario.key === "escalate"} onClick={() => setSelected({ scenario, option: null })}>Chọn kịch bản này</button>
+                    <button type="button" className={styles.optionButton} disabled={busy} aria-pressed={selected?.scenario.key === "escalate"} onClick={() => choose(scenario, null)}>Soạn đề nghị xử lý</button>
                   ) : scenario.options.map((option) => {
                     const active = selected?.scenario.key === scenario.key && selected.option?.lecturer_id === option.lecturer_id && selected.option?.merge_with_class_id === option.merge_with_class_id;
                     return (
-                      <button type="button" key={`${option.lecturer_id}-${option.merge_with_class_id ?? ""}`} className={`${styles.optionButton} ${active ? styles.optionActive : ""}`} aria-pressed={active} onClick={() => setSelected({ scenario, option })}>
+                      <button type="button" key={`${option.lecturer_id}-${option.merge_with_class_id ?? ""}`} className={`${styles.optionButton} ${active ? styles.optionActive : ""}`} disabled={busy} aria-pressed={active} onClick={() => choose(scenario, option)}>
                         <span className={styles.optionName}>{option.lecturer_name}{option.lecturer_code ? <small> · {option.lecturer_code}</small> : null}</span>
                         <span className={styles.optionLoad}>{option.load.classes} lớp · {option.load.credits} TC</span>
                         {option.moves.map((move) => <span key={move.class_id} className={styles.move}>Chuyển {move.class_code}: {move.from_lecturer} <ArrowRight size={11} /> {move.to_lecturer}</span>)}
@@ -213,15 +303,23 @@ export function ScenarioDialog({ classId, semesterId, focusLecturerId, onClose, 
           <footer className={styles.dialogFooter}>
             {needsApproval ? (
               <div className={styles.approval}>
-                <label><span>Người phê duyệt ({selected.scenario.authority.approver}) *</span><input value={approver} onChange={(event) => setApprover(event.target.value)} placeholder="Họ tên người phê duyệt" /></label>
-                <label><span>Lý do / căn cứ *</span><input value={reason} onChange={(event) => setReason(event.target.value)} placeholder="VD: GV đã đồng ý qua email ngày 26/10" /></label>
-                <small>Quyết định được ghi vào nhật ký kiểm toán và lớp sẽ được khóa để solver không đổi lại.</small>
+                <label><span>Người phê duyệt ({selected.scenario.authority.approver}) *</span><input required maxLength={200} disabled={busy} value={approver} onChange={(event) => setApprover(event.target.value)} placeholder="Họ tên người phê duyệt" /></label>
+                <label><span>Lý do / căn cứ *</span><input required maxLength={2000} disabled={busy} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="VD: GV đã đồng ý qua email ngày 26/10" /></label>
+                {needsLecturerConsent ? <label className={styles.confirmation}><input type="checkbox" required disabled={busy} checked={lecturerConsent} onChange={(event) => setLecturerConsent(event.target.checked)} /><span>Đã có sự đồng ý của giảng viên cho các nguyện vọng bị vượt trong phương án này</span></label> : null}
+                <small>Tên người phê duyệt do người thao tác nhập; quyết định và sự đồng ý được ghi vào nhật ký. Lớp sẽ được khóa để solver không đổi lại.</small>
               </div>
             ) : selected.scenario.key === "escalate" ? (
-              <div className={styles.approval}><label><span>Ghi chú gửi kèm</span><input value={reason} onChange={(event) => setReason(event.target.value)} placeholder="VD: đề nghị dời lớp sang Thứ 6 ca 2" /></label></div>
+              <div className={styles.approval}>
+                <label className={styles.escalationDraft}>
+                  <span>Nội dung đề nghị Phòng Đào tạo</span>
+                  <textarea rows={4} maxLength={2000} disabled={busy} value={reason} onChange={(event) => setReason(event.target.value)} />
+                </label>
+                <small>Nút Chuyển xử lý lưu đề nghị trong hồ sơ lớp để bạn chuyển cho Phòng Đào tạo.</small>
+              </div>
             ) : <small className={styles.footerHint}>Trong quyền Trưởng bộ môn — không vi phạm ràng buộc cứng nào.</small>}
+            {selected.scenario.key === "swap" ? <label className={styles.confirmation}><input type="checkbox" checked={lockSwap} disabled={busy} onChange={(event) => setLockSwap(event.target.checked)} /><span>Khóa cả phương án đổi chéo để giữ nguyên khi chạy lại solver</span></label> : null}
             <div className={styles.footerActions}>
-              <button type="button" className={styles.ghostButton} onClick={onClose}>Đóng</button>
+              <button type="button" className={styles.ghostButton} disabled={busy} onClick={dismiss}>Đóng</button>
               <button type="button" className={styles.primaryButton} disabled={!canApply} onClick={() => void apply()}>
                 {busy ? <LoaderCircle size={15} className={styles.spin} /> : <Check size={15} />}
                 {selected.scenario.key === "escalate" ? "Chuyển xử lý" : selected.scenario.key === "merge" ? "Ghép lớp" : "Áp dụng"}
@@ -259,8 +357,8 @@ export function AssignmentBoard({ classes, lecturers, semesterId, busy, onAssign
   const active = dragging ?? picked;
 
   // Assignments change after every drop; cached verdicts must not outlive them.
-  const assignmentKey = classes.map((item) => `${item.id}:${item.lecturer_id ?? ""}`).join(",");
-  useEffect(() => { setAnalysis({}); }, [assignmentKey]);
+  const assignmentKey = classes.map((item) => `${item.id}:${item.lecturer_id ?? ""}:${item.locked_assignment}`).join(",");
+  useEffect(() => { setAnalysis({}); }, [assignmentKey, semesterId]);
 
   const loadAnalysis = (item: ClassItem) => {
     if (analysis[item.id] || loadingClass === item.id) return;
@@ -290,7 +388,7 @@ export function AssignmentBoard({ classes, lecturers, semesterId, busy, onAssign
     if (clashes) return "clash";
     const row = analysis[active.id]?.[lecturerId];
     if (!row) return null;
-    if (row.is_eligible) return "ok";
+    if (row.is_eligible) return active.locked_assignment ? "approval" : "ok";
     return row.has_collision ? "clash" : "approval";
   };
 

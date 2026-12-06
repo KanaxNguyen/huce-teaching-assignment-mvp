@@ -58,8 +58,10 @@ from app.schemas.api import (
     UnmergeClassesRequest,
     ManualPreferenceDraftCreate,
     OptimizationRequest,
+    OverrideLockRequest,
     PreferenceDraftApply,
     PreferenceDraftUpdate,
+    ResolutionScenarioRequest,
     SemesterCreate,
     SeminarCreate,
     TemplateMappingUpdate,
@@ -1047,6 +1049,20 @@ def manual_assignment(class_id: int, payload: AssignmentChange, semester_id: int
     if isinstance(payload, dict): payload = AssignmentChange.model_validate(payload)
     allow_override = payload.allow_override_lock
     override_reason = payload.override_reason
+    from app.services.resolution_transaction import begin_resolution_mutation
+    begin_resolution_mutation(db)
+    if allow_override:
+        from app.services.unassigned_diagnostics import override_lock_assignment
+        from app.services.resolution_scenarios import validate_resolution_preview
+        try:
+            validate_resolution_preview(db, semester_id, class_id, payload.preview_token)
+            return override_lock_assignment(
+                db, semester_id, class_id, payload.lecturer_id, override_reason,
+                user=payload.approver, lock=payload.lock, lecturer_consent=payload.lecturer_consent,
+            )
+        except ValueError as error:
+            db.rollback()
+            raise HTTPException(422, str(error)) from error
     result = apply_manual_assignment(
         db,
         semester_id,
@@ -1096,21 +1112,23 @@ def update_class_resolution(
 @router.post("/classes/{class_id}/override-lock")
 def override_lock(
     class_id: int,
-    payload: dict,
+    payload: OverrideLockRequest,
     semester_id: int = Query(...),
     db: Session = Depends(get_db),
 ) -> dict:
     """Explicit human-in-the-loop lock override endpoint."""
     from app.services.unassigned_diagnostics import override_lock_assignment
-    lecturer_id = payload.get("lecturer_id")
-    reason = payload.get("reason", "")
-    user = payload.get("user", "Human Operator")
-    lock = bool(payload.get("lock", True))
-    if not lecturer_id:
-        raise HTTPException(422, "lecturer_id is required.")
+    from app.services.resolution_scenarios import validate_resolution_preview
+    from app.services.resolution_transaction import begin_resolution_mutation
+    begin_resolution_mutation(db)
     try:
-        return override_lock_assignment(db, semester_id, class_id, int(lecturer_id), reason, user=user, lock=lock)
+        validate_resolution_preview(db, semester_id, class_id, payload.preview_token)
+        return override_lock_assignment(
+            db, semester_id, class_id, payload.lecturer_id, payload.reason,
+            user=payload.user, lock=payload.lock, lecturer_consent=payload.lecturer_consent,
+        )
     except ValueError as err:
+        db.rollback()
         raise HTTPException(422, str(err)) from err
 
 @router.post("/classes/{class_id}/lock")
@@ -1142,11 +1160,15 @@ def class_resolution_scenarios(class_id: int, semester_id: int = Query(...), db:
 
 
 @router.post("/classes/{class_id}/scenarios/apply")
-def apply_class_resolution_scenario(class_id: int, payload: dict, semester_id: int = Query(...), db: Session = Depends(get_db)) -> dict:
+def apply_class_resolution_scenario(class_id: int, payload: ResolutionScenarioRequest, semester_id: int = Query(...), db: Session = Depends(get_db)) -> dict:
     from app.services.resolution_scenarios import apply_scenario
+    from app.services.resolution_transaction import begin_resolution_mutation
+    begin_resolution_mutation(db)
     try:
-        return apply_scenario(db, _semester_id(db, semester_id), class_id, payload)
+        return apply_scenario(db, _semester_id(db, semester_id), class_id,
+                              payload.model_dump(mode="json", exclude_none=True), require_preview=True)
     except ValueError as error:
+        db.rollback()
         raise HTTPException(422, str(error)) from error
 
 
@@ -1185,7 +1207,20 @@ def merge_classes(
     semester_id: int | None = Query(None),
     db: Session = Depends(get_db),
 ) -> dict:
+    from app.services.resolution_transaction import begin_resolution_mutation
+    begin_resolution_mutation(db)
     sid = _semester_id(db, semester_id)
+    if payload.preview_token is not None or payload.preview_class_id is not None:
+        from app.services.resolution_scenarios import build_scenarios, validate_resolution_preview
+        try:
+            validate_resolution_preview(db, sid, payload.preview_class_id, payload.preview_token)
+            scenario = next(s for s in build_scenarios(db, sid, payload.preview_class_id)["scenarios"] if s["key"] == "merge")
+            if not any(set(payload.class_ids) == set(option.get("merge_class_ids") or [payload.preview_class_id, option["merge_with_class_id"]])
+                       for option in scenario["options"]):
+                raise ValueError("Phương án ghép đã thay đổi. Hãy mở lại danh sách kịch bản.")
+        except ValueError as error:
+            db.rollback()
+            raise HTTPException(422, str(error)) from error
     classes = db.scalars(
         select(ClassSection)
         .options(selectinload(ClassSection.sessions), selectinload(ClassSection.course))
@@ -1196,7 +1231,21 @@ def merge_classes(
     ).all()
     if len(classes) < 2:
         raise HTTPException(400, "Cần ít nhất 2 lớp để thực hiện ghép lớp.")
+    if len(classes) != len(set(payload.class_ids)):
+        raise HTTPException(404, "Có lớp không tồn tại hoặc không thuộc kỳ học đã chọn; không ghép một phần danh sách.")
     first = classes[0]
+    selected_ids = {item.id for item in classes}
+    current_groups = {item.merged_group_id for item in classes if item.merged_group_id and item.merged_confirmed}
+    if current_groups:
+        existing = db.scalars(select(ClassSection).where(
+            ClassSection.semester_id == sid, ClassSection.merged_group_id.in_(current_groups),
+            ClassSection.merged_confirmed.is_(True), ClassSection.id.not_in(selected_ids),
+        )).all()
+        if existing:
+            raise HTTPException(400, "Cần chọn đủ các lớp của nhóm ghép đã xác nhận trước khi ghép lại.")
+    locked_lecturers = {item.assigned_lecturer_id for item in classes if item.locked_assignment and item.assigned_lecturer_id}
+    if len(locked_lecturers) > 1:
+        raise HTTPException(422, "Các lớp đang khóa cho giảng viên khác nhau; cần rà soát khóa trước khi ghép.")
     for other in classes[1:]:
         if not are_classes_mergeable(first, other):
             raise HTTPException(
@@ -1462,14 +1511,55 @@ def run_optimization(payload: OptimizationRequest, semester_id: int | None = Que
 @router.get("/optimization/runs")
 def get_optimization_runs(semester_id: int = Query(...), db: Session = Depends(get_db)) -> list[dict]:
     _semester_id(db, semester_id)
+    protected_ids = _protected_optimization_run_ids(db, semester_id)
     return [
-        {"id": run.id, "status": run.status, "score": run.score, "summary": run.summary, "created_at": run.created_at}
+        {
+            "id": run.id, "status": run.status, "score": run.score,
+            "summary": run.summary, "created_at": run.created_at,
+            "hidden": bool(run.summary.get("hidden_from_history")),
+            "can_hide": run.id not in protected_ids,
+        }
         for run in db.scalars(
             select(OptimizationRun)
             .where(OptimizationRun.semester_id == semester_id)
-            .order_by(OptimizationRun.created_at.desc())
+            .order_by(OptimizationRun.created_at.desc(), OptimizationRun.id.desc())
         ).all()
     ]
+
+
+def _protected_optimization_run_ids(db: Session, semester_id: int) -> set[int]:
+    latest = db.scalar(
+        select(OptimizationRun.id)
+        .where(OptimizationRun.semester_id == semester_id)
+        .order_by(OptimizationRun.created_at.desc(), OptimizationRun.id.desc())
+        .limit(1)
+    )
+    plan = latest_plan_run(db, semester_id)
+    current = latest_current_run(db, semester_id)
+    return {run_id for run_id in (latest, plan.id if plan else None, current.id if current else None) if run_id is not None}
+
+
+class RunHistoryVisibility(BaseModel):
+    hidden: bool
+
+
+@router.put("/optimization/runs/{run_id}/history-visibility")
+def update_run_history_visibility(
+    run_id: int, payload: RunHistoryVisibility,
+    semester_id: int = Query(...), db: Session = Depends(get_db),
+) -> dict:
+    run = db.scalar(
+        select(OptimizationRun)
+        .where(OptimizationRun.id == run_id, OptimizationRun.semester_id == semester_id)
+        .with_for_update()
+    )
+    if run is None:
+        raise HTTPException(404, "Không tìm thấy phiên tối ưu trong kỳ học này.")
+    if payload.hidden and run_id in _protected_optimization_run_ids(db, semester_id):
+        raise HTTPException(409, "Không thể ẩn phiên mới nhất hoặc phiên đang dùng để phân công.")
+    run.summary = {**run.summary, "hidden_from_history": payload.hidden}
+    db.commit()
+    return {"id": run_id, "hidden": payload.hidden}
 
 
 @router.get("/optimization/runs/{run_id}/diff")
@@ -1487,9 +1577,15 @@ def get_optimization_run_diff(run_id: int, semester_id: int = Query(...), db: Se
     before = {item.class_id: item for item in before_rows}
     after = {item.class_id: item for item in current_rows}
     changes = []
+    unchanged = []
     for class_id in sorted(set(before).union(after)):
         left, right = before.get(class_id), after.get(class_id)
         if left and right and left.lecturer_id == right.lecturer_id:
+            unchanged.append({
+                "class_id": class_id,
+                "class_code": right.class_section.class_code if right.class_section else str(class_id),
+                "lecturer": right.lecturer.canonical_name if right.lecturer else None,
+            })
             continue
         group = (right or left).class_section if right else db.get(ClassSection, class_id)
         changes.append({
@@ -1499,12 +1595,22 @@ def get_optimization_run_diff(run_id: int, semester_id: int = Query(...), db: Se
             "source": right.source if right else None,
             "locked": right.locked if right else False,
         })
-    current_unassigned = len((run.summary or {}).get("unassigned", []))
+    unassigned_rows = (run.summary or {}).get("unassigned", [])
+    unassigned_ids = {item["class_id"] for item in unassigned_rows if isinstance(item, dict) and "class_id" in item}
+    codes = dict(db.execute(select(ClassSection.id, ClassSection.class_code).where(
+        ClassSection.semester_id == semester_id, ClassSection.id.in_(unassigned_ids),
+    )).all()) if unassigned_ids else {}
+    unassigned_classes = [
+        {"class_id": class_id, "class_code": codes.get(class_id, str(class_id))}
+        for class_id in sorted(unassigned_ids)
+    ]
+    current_unassigned = len(unassigned_rows)
     previous_unassigned = len((previous.summary or {}).get("unassigned", [])) if previous else 0
     return {
         "run_id": run.id, "previous_run_id": previous.id if previous else None,
         "assigned": len(after), "unassigned": current_unassigned,
         "changed_assignments": len(changes), "changes": changes,
+        "unchanged_assignments": unchanged, "unassigned_classes": unassigned_classes,
         "new_problems": max(0, current_unassigned - previous_unassigned),
         "resolved_problems": max(0, previous_unassigned - current_unassigned),
     }

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -191,7 +191,7 @@ def diagnose_unassigned_classes(
         for lec_id in active_lecturer_ids:
             checked = check_assignment_change(db, semester_id, section.id, lec_id, context=check_context)
             blocking = set(checked["blocking_reasons"])
-            if "COURSE_CAPABILITY_MISSING" in blocking or "LECTURER_DEPARTMENT_MISMATCH" in blocking:
+            if {"COURSE_CAPABILITY_MISSING", "COURSE_CAPABILITY_FORBIDDEN", "LECTURER_DEPARTMENT_MISMATCH"} & blocking:
                 capable_lec_ids.discard(lec_id)
             else:
                 capable_lec_ids.add(lec_id)
@@ -889,8 +889,12 @@ def override_lock_assignment(
     class_id: int,
     lecturer_id: int,
     reason: str,
-    user: str = "Human Operator",
+    user: str = "",
     lock: bool = True,
+    *,
+    lecturer_consent: bool = False,
+    scenario: str | None = None,
+    authority_level: int | None = None,
 ) -> dict[str, Any]:
     """Human-in-the-loop controlled lock override.
 
@@ -907,13 +911,17 @@ def override_lock_assignment(
     if not lecturer:
         raise ValueError("Không tìm thấy giảng viên.")
 
-    if not reason or not reason.strip():
-        raise ValueError("OVERRIDE_REASON_REQUIRED: Cần nhập lý do ghi đè phân công có kiểm soát.")
+    if not isinstance(reason, str) or not 5 <= len(reason.strip()) <= 2000:
+        raise ValueError("OVERRIDE_REASON_REQUIRED: Cần nhập lý do từ 5 đến 2000 ký tự sau khi bỏ khoảng trắng.")
+    if not isinstance(user, str) or not 1 <= len(user.strip()) <= 200:
+        raise ValueError("OVERRIDE_APPROVER_REQUIRED: Cần nhập người phê duyệt từ 1 đến 200 ký tự.")
+    reason, user = reason.strip(), user.strip()
 
     # The exception is limited to this class/lecturer pair: a clash, a
     # lecturer-wide limit or a hard seminar would make every later solve fail.
     from app.services.manual_assignment import OVERRIDE_BYPASSABLE
-    check = check_assignment_change(db, semester_id, class_id, lecturer_id)
+    context = assignment_check_context(db, semester_id)
+    check = check_assignment_change(db, semester_id, class_id, lecturer_id, context=context)
     reasons = set(check["blocking_reasons"])
     refused = sorted(reasons - OVERRIDE_BYPASSABLE)
     if refused:
@@ -925,13 +933,31 @@ def override_lock_assignment(
             + (f" ({clashes})" if clashes else "")
             + ". Chuyển lớp trùng giờ hoặc sửa ràng buộc của giảng viên trước.")
     bypassed = sorted(reasons & OVERRIDE_BYPASSABLE)
+    if reasons & {"HARD_AVAILABILITY_CONFLICT", "HARD_PREFERENCE_CONFLICT"} and lecturer_consent is not True:
+        raise ValueError("LECTURER_CONSENT_REQUIRED: Cần xác nhận đã có sự đồng ý của giảng viên để vượt nguyện vọng.")
     peers = [peer for peer in db.scalars(select(ClassSection).where(ClassSection.semester_id == semester_id))
              if peer.id != section.id and confirmed_merge(section, peer)]
     if any(peer.locked_assignment and peer.assigned_lecturer_id not in (None, lecturer_id) for peer in peers):
         raise ValueError("OVERRIDE_NOT_ALLOWED: Lớp ghép đang khóa cho giảng viên khác; mở khóa nhóm ghép trước.")
 
-    previous_lecturer_id = section.assigned_lecturer_id
+    for peer in peers:
+        peer_check = check_assignment_change(db, semester_id, peer.id, lecturer_id, context=context)
+        if set(peer_check["blocking_reasons"]) - set(bypassed):
+            raise ValueError(f"Lớp ghép {peer.class_code} có ràng buộc riêng. Rà soát cả nhóm trước khi ghi đè.")
+
+    previous_lecturer_id = context["state"].get(class_id, (None,))[0]
     was_locked = section.locked_assignment
+
+    from app.services.assignment_state import override_rule_fingerprints
+    approval_fingerprints = {}
+    for item in [section, *peers]:
+        snapshot = override_rule_fingerprints(db, semester_id, item.id, lecturer_id, context=context)
+        snapshot["rules"] = {code: value for code, value in snapshot["rules"].items() if code in bypassed}
+        approved_ids = {key for records in snapshot["rules"].values() for key in records}
+        snapshot["constraint_records"] = {
+            key: value for key, value in snapshot["constraint_records"].items() if key in approved_ids
+        }
+        approval_fingerprints[str(item.id)] = snapshot
 
     from app.models.entities import ValidationIssue
     audit_entry = ValidationIssue(
@@ -946,28 +972,38 @@ def override_lock_assignment(
             "was_locked": was_locked,
             "reason": reason.strip(),
             "performed_by": user,
+            "performed_at": datetime.now(timezone.utc).isoformat(),
+            "lecturer_consent": lecturer_consent is True,
+            "scenario": scenario,
+            "authority_level": authority_level,
             "bypassed_rules": bypassed,
             "merged_peers": [peer.id for peer in peers],
+            "approval_fingerprints": approval_fingerprints,
+            "previous_assignments": {
+                str(item.id): context["state"].get(item.id, (None,))[0] for item in [section, *peers]
+            },
         },
         raw_value=reason.strip(),
         resolution_status="RESOLVED",
     )
-    db.add(audit_entry)
+    try:
+        db.add(audit_entry)
+        # The assignment, approval evidence and plan version are one transaction.
+        changes = {}
+        for item in [section, *peers]:
+            item.assigned_lecturer_id = lecturer_id
+            item.assignment_source = "MANUAL_OVERRIDE"
+            item.locked_assignment = lock
+            item.resolution_status = "MANUALLY_RESOLVED"
+            item.resolution_notes = f"Ghi đè phân công: {reason} (Bởi: {user})"
+            changes[item.id] = (lecturer_id, "MANUAL_OVERRIDE", lock)
 
-    # Update class section and, for a confirmed merge, the classes taught with it.
-    changes = {}
-    for item in [section, *peers]:
-        item.assigned_lecturer_id = lecturer_id
-        item.assignment_source = "MANUAL_OVERRIDE"
-        item.locked_assignment = lock
-        item.resolution_status = "MANUALLY_RESOLVED"
-        item.resolution_notes = f"Ghi đè phân công: {reason.strip()} (Bởi: {user})"
-        changes[item.id] = (lecturer_id, "MANUAL_OVERRIDE", lock)
-
-    from app.services.assignment_state import save_manual_version
-    save_manual_version(db, semester_id, changes)
-
-    db.commit()
+        from app.services.assignment_state import save_manual_version
+        save_manual_version(db, semester_id, changes)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {
         "success": True,
         "class_id": section.id,

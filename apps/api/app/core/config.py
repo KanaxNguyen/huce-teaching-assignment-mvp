@@ -5,8 +5,15 @@ from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _project_root() -> Path:
+    for directory in Path(__file__).resolve().parents:
+        if (directory / "alembic.ini").is_file():
+            return directory
+    return Path(__file__).resolve().parents[4]
+
+
 class Settings(BaseSettings):
-    project_root: Path = Path(__file__).resolve().parents[4]
+    project_root: Path = _project_root()
     environment: Literal["development", "staging", "production"] = "development"
     database_url: str = "sqlite:///./storage/database/huce.db"
     upload_dir: Path = Path("./storage/uploads")
@@ -17,13 +24,14 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3010,http://localhost:3010",
         validation_alias=AliasChoices("ALLOWED_ORIGINS", "CORS_ORIGINS"),
     )
-    storage_backend: Literal["local", "s3"] = "local"
+    storage_backend: Literal["local", "s3", "blob"] = "local"
     max_upload_bytes: int = 20 * 1024 * 1024
     s3_endpoint_url: str | None = None
     s3_bucket: str | None = None
     s3_region: str | None = None
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
+    blob_read_write_token: str | None = None
     internal_api_token: str | None = None
     run_migrations_on_startup: bool | None = None
 
@@ -58,16 +66,19 @@ class Settings(BaseSettings):
             missing.append("RUN_MIGRATIONS_ON_STARTUP=false")
         if self.database_url.startswith("sqlite"):
             missing.append("DATABASE_URL (PostgreSQL)")
-        if self.storage_backend != "s3":
-            missing.append("STORAGE_BACKEND=s3")
-        for name, value in (
-            ("ALLOWED_ORIGINS", self.allowed_origins),
-            ("S3_BUCKET", self.s3_bucket),
-            ("S3_REGION", self.s3_region),
-            ("S3_ACCESS_KEY_ID", self.s3_access_key_id),
-            ("S3_SECRET_ACCESS_KEY", self.s3_secret_access_key),
-            ("INTERNAL_API_TOKEN", self.internal_api_token),
-        ):
+        if self.storage_backend not in {"s3", "blob"}:
+            missing.append("STORAGE_BACKEND=s3 hoặc blob")
+        required = [("ALLOWED_ORIGINS", self.allowed_origins), ("INTERNAL_API_TOKEN", self.internal_api_token)]
+        if self.storage_backend == "s3":
+            required.extend([
+                ("S3_BUCKET", self.s3_bucket),
+                ("S3_REGION", self.s3_region),
+                ("S3_ACCESS_KEY_ID", self.s3_access_key_id),
+                ("S3_SECRET_ACCESS_KEY", self.s3_secret_access_key),
+            ])
+        if self.storage_backend == "blob":
+            required.append(("BLOB_READ_WRITE_TOKEN", self.blob_read_write_token))
+        for name, value in required:
             if not value:
                 missing.append(name)
         if any(

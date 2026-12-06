@@ -328,28 +328,25 @@ def test_unsupported_and_hypothetical_capabilities_cannot_enter_candidates():
 
 
 def test_dashboard_alignment_real_dataset():
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import Session
     from app.services.importer import dashboard
-    from app.services.source_authority import latest_current_run
-    db_path = ROOT / "huce-teaching-assignment-mvp/storage/database/huce_test.db"
-    if not db_path.is_file():
-        pytest.skip(f"Real DB fixture not available: {db_path}")
-    real_engine = create_engine(f"sqlite:///{db_path}")
-    with Session(real_engine) as db:
-        run = latest_current_run(db, 4)
-        d = dashboard(db, 4)
-        assert d["classes"] == 158
-        if run:
-            assigned_ids = set(db.scalars(select(Assignment.class_id).where(Assignment.run_id == run.id)).all())
-            assert d["unassigned_classes"] == 158 - len(assigned_ids)
-            assert d["optimization_status"] == run.status
-
-        # Historical run 14 explicit check (2 unassigned)
-        d14 = dashboard(db, 4, run_id=14)
-        assert d14["classes"] == 158
-        assert d14["unassigned_classes"] == 2
-        assert d14["optimization_status"] == "feasible"
+    # Reproduce the snapshot/current-run distinction without depending on a
+    # particular developer DB, semester ID, or historical run number.
+    with SessionLocal() as db:
+        sem, teacher, course = setup_solver(db)
+        for index in range(3):
+            group(db, sem, course, 2, 1, 3, index)
+        db.commit()
+        previous = solve(db, 3, False, sem.id)
+        other = Lecturer(code="GV_B", canonical_name="Lecturer B", confirmed=True)
+        db.add(other); db.flush()
+        db.add(LecturerCourseCapability(lecturer_id=other.id, course_id=course.id, allowed=True, confirmed=True))
+        db.commit()
+        current = solve(db, 3, False, sem.id)
+        assert dashboard(db, sem.id)["unassigned_classes"] == 1
+        historic = dashboard(db, sem.id, run_id=previous.id)
+        assert historic["classes"] == 3 and historic["unassigned_classes"] == 2
+        assert historic["optimization_status"] == previous.status
+        assert dashboard(db, sem.id)["optimization_status"] == current.status
 
 
 def test_export_completeness_includes_all_158_groups_and_supplementary_71kme(tmp_path):
@@ -456,3 +453,36 @@ def test_every_one_of_the_158_teaching_groups_appears_exactly_once_in_export(tmp
 
         assert exported_groups == all_db_groups
         assert len(exported_groups) == 158
+
+
+def test_run_diff_lists_changed_unchanged_and_unassigned_classes():
+    from app.models.entities import OptimizationRun
+
+    with SessionLocal() as db:
+        sem, teacher, course = setup_solver(db)
+        replacement = Lecturer(code="GV_B", canonical_name="Lecturer B", confirmed=True)
+        db.add(replacement)
+        first = group(db, sem, course, 2, 1, 3, 1)
+        second = group(db, sem, course, 3, 1, 3, 2)
+        third = group(db, sem, course, 4, 1, 3, 3)
+        previous = OptimizationRun(semester_id=sem.id, status="optimal", summary={})
+        latest = OptimizationRun(semester_id=sem.id, status="feasible", summary={"unassigned": [{"class_id": third.id}]})
+        db.add_all([previous, latest])
+        db.flush()
+        db.add_all([
+            Assignment(semester_id=sem.id, run_id=run.id, class_id=section.id, lecturer_id=lecturer.id)
+            for run, section, lecturer in [
+                (previous, first, teacher), (previous, second, teacher),
+                (latest, first, replacement), (latest, second, teacher),
+            ]
+        ])
+        semester_id, run_id = sem.id, latest.id
+        db.commit()
+
+    response = TestClient(app).get(f"/api/v1/optimization/runs/{run_id}/diff?semester_id={semester_id}")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["changed_assignments"] == 1
+    assert [(row["class_code"], row["after_lecturer"]) for row in data["changes"]] == [("G1", "Lecturer B")]
+    assert [(row["class_code"], row["lecturer"]) for row in data["unchanged_assignments"]] == [("G2", "Lecturer A")]
+    assert [row["class_code"] for row in data["unassigned_classes"]] == ["G3"]

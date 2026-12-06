@@ -97,9 +97,38 @@ class S3CompatibleStorage:
             yield path
 
 
+class VercelBlobStorage:
+    """Private, durable object storage for Vercel's stateless Python function."""
+
+    def put(self, source: Path, key: str) -> str:
+        from vercel.blob.sync import put_blob
+
+        safe_key = _safe_key(key)
+        put_blob(safe_key, source.read_bytes(), access="private", allow_overwrite=False)
+        return f"blob://{safe_key}"
+
+    @contextmanager
+    def materialize(self, reference: str) -> Iterator[Path]:
+        from vercel.blob import BlobNotFoundError
+        from vercel.blob.sync import get_blob
+
+        if not reference.startswith("blob://"):
+            raise ValueError("STORAGE_REFERENCE_INVALID")
+        key = _safe_key(reference.removeprefix("blob://"))
+        with tempfile.TemporaryDirectory(prefix="huce-blob-") as directory:
+            path = Path(directory) / Path(key).name
+            try:
+                path.write_bytes(get_blob(key, access="private").body)
+            except BlobNotFoundError as error:
+                raise FileNotFoundError(reference) from error
+            yield path
+
+
 def get_storage_backend(config: Settings = settings) -> StorageBackend:
     if config.storage_backend == "local":
         return LocalStorage(config.resolve(config.upload_dir) / "objects")
+    if config.storage_backend == "blob":
+        return VercelBlobStorage()
     return S3CompatibleStorage(
         bucket=config.s3_bucket or "",
         region=config.s3_region or "",

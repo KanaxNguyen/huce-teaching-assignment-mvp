@@ -20,12 +20,14 @@ from sqlalchemy.orm import Session
 
 from app.optimization.occurrences import confirmed_merge, meeting_occurrences
 from app.optimization.solver import _event_slots, _normalized_type, _overlap, _slot_match
-from app.services.manual_assignment import OVERRIDE_BYPASSABLE, assignment_check_context, check_assignment_change
+from app.services.assignment_state import approved_override_rules
+from app.services.manual_assignment import assignment_check_context, check_assignment_change
 
 BLOCKS = ((1, 3), (4, 6), (7, 9), (10, 12), (13, 15))
 
 REASON_LABELS = {
     "COURSE_CAPABILITY_MISSING": "chưa có năng lực dạy môn",
+    "COURSE_CAPABILITY_FORBIDDEN": "được đánh dấu không dạy môn này",
     "LECTURER_DEPARTMENT_MISMATCH": "thuộc bộ môn khác",
     "LECTURER_INACTIVE": "không còn hoạt động",
     "LECTURER_NOT_PARTICIPATING": "không tham gia kỳ này",
@@ -58,6 +60,7 @@ def static_candidates(db: Session, semester_id: int, context: dict | None = None
         for group in groups.values() if group.locked_assignment and group.assigned_lecturer_id
     }
     static_context = {**context, "state": locked_state}
+    approvals = approved_override_rules(db, semester_id, context=context)
     candidates: dict[int, set[int]] = {}
     reasons: dict[int, dict[int, list[str]]] = {}
     for class_id, group in groups.items():
@@ -69,7 +72,7 @@ def static_candidates(db: Session, semester_id: int, context: dict | None = None
             result = check_assignment_change(db, semester_id, class_id, lecturer_id, context=static_context)
             approved_exception = (group.locked_assignment and group.assignment_source == "MANUAL_OVERRIDE"
                                   and group.assigned_lecturer_id == lecturer_id
-                                  and not set(result["blocking_reasons"]) - OVERRIDE_BYPASSABLE)
+                                  and set(result["blocking_reasons"]) <= approvals.get((class_id, lecturer_id), frozenset()))
             if result["valid"] or approved_exception:
                 candidates[class_id].add(lecturer_id)
             else:

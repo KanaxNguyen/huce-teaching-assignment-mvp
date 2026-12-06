@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ConstraintCreate(BaseModel):
@@ -52,9 +52,36 @@ class MergedDecision(BaseModel):
     confirmed: bool
 
 
+class ResolutionScenarioRequest(BaseModel):
+    scenario: Literal["direct", "swap", "merge", "locked", "consent", "capability", "borrow", "escalate"]
+    lecturer_id: int | None = None
+    reason: str = Field(default="", max_length=2000)
+    approver: str = Field(default="", max_length=200)
+    lock: bool = False
+    moves: list[tuple[int, int]] | None = None
+    preview_token: str | None = Field(default=None, max_length=256)
+    lecturer_consent: bool = Field(default=False, strict=True)
+
+
+class OverrideLockRequest(BaseModel):
+    lecturer_id: int = Field(gt=0)
+    reason: str = Field(min_length=5, max_length=2000)
+    user: str = Field(min_length=1, max_length=200)
+    lock: bool = True
+    lecturer_consent: bool = Field(default=False, strict=True)
+    preview_token: str | None = Field(default=None, max_length=256)
+
+    @field_validator("reason", "user", mode="before")
+    @classmethod
+    def trim_approval_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
 class MergeClassesRequest(BaseModel):
     class_ids: list[int] = Field(min_length=2)
     merged_group_id: str | None = None
+    preview_token: str | None = Field(default=None, max_length=256)
+    preview_class_id: int | None = Field(default=None, gt=0)
 
 
 class UnmergeClassesRequest(BaseModel):
@@ -163,6 +190,9 @@ class AssignmentChange(BaseModel):
     lock: bool = False
     allow_override_lock: bool = False
     override_reason: str = ""
+    approver: str = Field(default="", max_length=200)
+    lecturer_consent: bool = Field(default=False, strict=True)
+    preview_token: str | None = Field(default=None, max_length=256)
 
 
 class SemesterUpdate(BaseModel):

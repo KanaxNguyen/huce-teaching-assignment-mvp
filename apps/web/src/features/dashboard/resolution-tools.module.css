@@ -48,7 +48,7 @@
 .dialogHeader { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 12px; border-bottom: 1px solid var(--color-border); }
 .dialogHeader h3 { margin: 4px 0 2px; font-size: 1.1rem; }
 .dialogHeader small { color: var(--color-text-muted); font-size: .76rem; }
-.dialogBody { flex: 1; overflow-y: auto; padding: 14px 20px; }
+.dialogBody { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 20px; }
 .loadingLine, .errorLine { display: flex; align-items: center; gap: 8px; margin: 12px 20px 0; font-size: .82rem; }
 .errorLine { padding: 9px 12px; color: var(--color-danger); background: var(--color-danger-soft); border-radius: 9px; }
 .dialogBody .errorLine { margin: 0 0 12px; }
@@ -59,6 +59,8 @@
 .why { margin-bottom: 12px; font-size: .8rem; }
 .why summary { color: var(--color-primary-strong); font-weight: 650; cursor: pointer; }
 .why ul { margin: 6px 0 0; padding-left: 18px; color: var(--color-text-muted); line-height: 1.5; }
+.conflictDetails { margin-bottom: 12px; padding: 10px 12px; background: var(--color-warning-soft); border-radius: 8px; font-size: .8rem; }
+.conflictDetails ul { margin: 5px 0 0; padding-left: 18px; line-height: 1.5; }
 .scenarioList { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
 .scenario { display: flex; flex-direction: column; gap: 7px; padding: 12px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 12px; }
 .scenarioActive { border-color: var(--color-primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 22%, transparent); }
@@ -81,8 +83,12 @@
 .dialogFooter { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; padding: 12px 20px 16px; border-top: 1px solid var(--color-border); background: var(--color-surface-muted); }
 .approval { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; flex: 1 1 420px; }
 .approval label { display: flex; flex-direction: column; gap: 4px; font-size: .72rem; font-weight: 650; color: var(--color-text-muted); }
-.approval input { min-height: 34px; padding: 0 10px; font: inherit; font-size: .82rem; color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 8px; }
+.approval :is(input, textarea) { min-height: 34px; padding: 0 10px; font: inherit; font-size: .82rem; color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 8px; }
+.approval .escalationDraft { grid-column: 1 / -1; }
+.escalationDraft textarea { padding-block: 7px; resize: vertical; max-height: 30vh; }
 .approval small { grid-column: 1 / -1; color: var(--color-text-muted); font-size: .7rem; }
+.confirmation { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 8px; grid-column: 1 / -1; font-size: .76rem; line-height: 1.45; }
+.confirmation input[type="checkbox"] { flex: none; width: 16px; min-height: 16px; margin: 2px 0 0; padding: 0; }
 .footerHint { color: var(--color-success); font-size: .76rem; font-weight: 650; }
 .footerActions { display: flex; gap: 8px; }
 

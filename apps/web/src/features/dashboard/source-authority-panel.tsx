@@ -16,7 +16,7 @@ const diffLabels: Record<string, string> = {UNCHANGED: 'Giữ nguyên', ADDED: '
 const lockReasonLabels: Record<string, string> = {TIMETABLE_CONFLICT: 'cùng giảng viên trùng giờ với lớp khác, không phải lớp ghép trùng toàn bộ lịch', COURSE_CAPABILITY_MISSING: 'thiếu năng lực giảng dạy', MULTI_LECTURER_REVIEW: 'nhiều giảng viên', LECTURER_INACTIVE: 'giảng viên không hoạt động', LECTURER_NOT_PARTICIPATING: 'giảng viên không tham gia kỳ'};
 const roles = {CURRENT_SCHEDULE: 'Lịch học', PREFERENCE: 'Nguyện vọng', HISTORICAL: 'Lịch sử', OUTPUT_TEMPLATE: 'Mẫu đầu ra', REFERENCE_MATRIX: 'Ma trận tham chiếu'};
 
-export function SourceAuthorityPanel({semesterId, refreshKey, onChanged, onStateChanged}: {semesterId: number; refreshKey: string | null; onChanged?: () => void; onStateChanged?: (state: SourceState | null) => void}) {
+export function SourceAuthorityPanel({semesterId, refreshKey, onChanged, onStateChanged, primaryUploadsAvailable = false}: {semesterId: number; refreshKey: string | null; onChanged?: () => void; onStateChanged?: (state: SourceState | null) => void; primaryUploadsAvailable?: boolean}) {
   const [state, setState] = useState<SourceState | null>(null);
   const [lecturers, setLecturers] = useState<Lecturer[]>([]);
   const [preview, setPreview] = useState<SourcePreview | null>(null);
@@ -70,12 +70,12 @@ export function SourceAuthorityPanel({semesterId, refreshKey, onChanged, onState
     {error ? <div role="alert"><p>{error}</p><button type="button" className={styles.secondaryButton} onClick={() => void load()}>Thử tải lại nguồn</button></div> : null}
     {(['CURRENT_SCHEDULE', 'PREFERENCE'] as const).map(role => {
       const active = state?.sources.find(s => s.source_type === role && s.active);
-      return <p key={role}><strong>{roles[role]}: </strong>{active ? <>{active.original_filename} · {active.content_hash?.slice(0,12) ?? 'Chưa xác minh hash'} · {new Date(active.created_at).toLocaleString('vi-VN')} · <strong>ACTIVE</strong></> : state ? 'Chưa chọn nguồn — dữ liệu cũ chưa xác minh' : 'Chưa xác định vì chưa tải được dữ liệu nguồn'}</p>;
+      return <p key={role}><strong>{roles[role]}: </strong>{active ? <>{active.original_filename} · {active.content_hash?.slice(0,12) ?? 'Chưa xác minh hash'} · {new Date(active.created_at).toLocaleString('vi-VN')} · <strong>Đang sử dụng</strong></> : state ? 'Chưa có file được kích hoạt cho kỳ này' : 'Chưa xác định vì chưa tải được dữ liệu nguồn'}</p>;
     })}
-    <p><strong>MULTI-LECTURER: {state?.issues.filter(i => i.code !== 'SOURCE_CHANGED_REVIEW_REQUIRED').length ?? 0}</strong> · <strong>SOURCE CHANGE REVIEW: {state?.issues.filter(i => i.code === 'SOURCE_CHANGED_REVIEW_REQUIRED').length ?? 0}</strong></p>
-    <details><summary>Thêm một nguồn riêng</summary>
-      <label className={styles.field}><span>Vai trò nguồn tải lên</span><select value={uploadRole} onChange={e => setUploadRole(e.target.value as SourceRole | '')}><option value="">Chọn vai trò</option>{Object.entries(roles).map(([role,label]) => <option key={role} value={role}>{label}</option>)}</select></label>
-      <label className={styles.field}><span>Workbook nguồn</span><input type="file" accept=".xlsx,.xls" onChange={e => setUploadFile(e.target.files?.[0] ?? null)} /></label>
+    <p><strong>Nhiều giảng viên: {state?.issues.filter(i => i.code !== 'SOURCE_CHANGED_REVIEW_REQUIRED').length ?? 0}</strong> · <strong>Cần kiểm tra sau khi đổi nguồn: {state?.issues.filter(i => i.code === 'SOURCE_CHANGED_REVIEW_REQUIRED').length ?? 0}</strong></p>
+    <details><summary>{primaryUploadsAvailable ? "Thêm tài liệu tham chiếu" : "Thêm một nguồn riêng"}</summary>
+      <label className={styles.field}><span>Loại tài liệu</span><select value={uploadRole} onChange={e => setUploadRole(e.target.value as SourceRole | '')}><option value="">Chọn vai trò</option>{Object.entries(roles).filter(([role]) => !primaryUploadsAvailable || !["CURRENT_SCHEDULE", "PREFERENCE"].includes(role)).map(([role,label]) => <option key={role} value={role}>{label}</option>)}</select></label>
+      <label className={styles.field}><span>File Excel</span><input type="file" accept=".xlsx,.xls" onChange={e => setUploadFile(e.target.files?.[0] ?? null)} /></label>
       <button className={styles.secondaryButton} disabled={busy || !uploadRole || !uploadFile} onClick={async () => {
         if (!uploadFile || !uploadRole) return;
         setBusy(true); setError(null);
@@ -84,16 +84,16 @@ export function SourceAuthorityPanel({semesterId, refreshKey, onChanged, onState
         finally {setBusy(false);}
       }}>Lưu nguồn ứng viên</button>
     </details>
-    <div className={styles.tableWrap}><table className={styles.sourceTable}><thead><tr><th>Nguồn</th><th>Vai trò</th><th>Hash / Trạng thái</th><th>Thao tác</th></tr></thead><tbody>
+    <div className={styles.tableWrap}><table className={styles.sourceTable}><thead><tr><th>Nguồn</th><th>Vai trò</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>
       {state?.sources.map(source => <tr key={source.id}>
         <td>{source.original_filename}<br /><small>{new Date(source.created_at).toLocaleString('vi-VN')}</small></td>
-        <td>{roles[source.source_type]}</td><td>{source.content_hash?.slice(0,12) ?? 'LEGACY / UNVERIFIED'} · {source.active ? 'ACTIVE' : 'Ứng viên'}</td>
+        <td>{roles[source.source_type]}</td><td>{source.content_hash?.slice(0,12) ?? 'Chưa xác minh'} · {source.active ? 'Đang sử dụng' : 'Chờ đối chiếu'}</td>
         <td>{!source.active && ['CURRENT_SCHEDULE','PREFERENCE'].includes(source.source_type) ? <button className={styles.secondaryButton} disabled={busy} onClick={async () => {
           setBusy(true); setError(null); setConfirmed(false); setLockImported(false); setShowAllChanges(false);
           try {setPreview(await api.previewSource(source.id, source.source_type, semesterId));}
           catch(e) {setError(e instanceof Error ? e.message : 'Không thể đối chiếu.');}
           finally {setBusy(false);}
-        }}>Đối chiếu / Compare</button> : source.active ? 'Đang sử dụng' : 'Chỉ tham chiếu'}</td>
+        }}>Đối chiếu</button> : source.active ? 'Đang sử dụng' : 'Chỉ tham chiếu'}</td>
       </tr>)}
     </tbody></table></div>
     {preview ? <div className={styles.flatPanel} aria-label="Đối chiếu nguồn">
@@ -109,7 +109,7 @@ export function SourceAuthorityPanel({semesterId, refreshKey, onChanged, onState
       {preview.source_type === 'CURRENT_SCHEDULE' ? <label className={styles.field}><span>Phân công có sẵn trong nguồn</span><select value={lockImported ? 'locked' : 'unlocked'} onChange={e => setLockImported(e.target.value === 'locked')}><option value="unlocked">Giữ phân công, cho phép solver tối ưu lại</option><option value="locked">Khóa phân công có sẵn sau khi kiểm tra</option></select><small>Lớp hợp lệ được khóa; lớp ghép (cùng giảng viên, cùng lịch trong file) được xác nhận ghép. Lớp còn xung đột hoặc chưa có giảng viên sẽ được liệt kê, không bị khóa.</small></label> : null}
       <ul>{preview.consequences.map(c => <li key={c}>{c}</li>)}</ul>
       <label className={styles.switchLabel}><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />Tôi đã rà soát thay đổi và xác nhận sử dụng nguồn này.</label>
-      <button className={styles.primaryButton} disabled={busy || !confirmed || !preview.can_activate} onClick={() => void activate()}>Xác nhận kích hoạt / Activate</button>
+      <button className={styles.primaryButton} disabled={busy || !confirmed || !preview.can_activate} onClick={() => void activate()}>Kích hoạt nguồn</button>
       <button className={styles.secondaryButton} disabled={busy} onClick={() => setPreview(null)}>Hủy</button>
     </div> : null}
     {state?.issues.map(issue => <SourceReview key={issue.id} issue={issue} lecturers={lecturers} semesterId={semesterId} onResolved={async () => {await load(); onChanged?.();}} />)}

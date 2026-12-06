@@ -53,6 +53,19 @@ def test_schedule_parser_supports_blank_subheader_before_data(tmp_path):
     assert len(result.classes) == 1
 
 
+def test_schedule_parser_ignores_source_note_but_still_rejects_incomplete_class(tmp_path):
+    path = tmp_path / "footer.xlsx"
+    _schedule_book(path, [
+        [1, "M1", "Math", "L1", "", 2, "1-3", "P", 3, "", "01/01/2026", "01/06/2026", "123"],
+        [2, "M1", "Math", None, "", 2, "4-6", "P", 3, "", "01/01/2026", "01/06/2026", "123"],
+        ["Nguồn cấu trúc: mẫu lịch học HUCE"],
+    ])
+    result = parse_schedule(path)
+    assert result.rows_accepted == 1
+    assert result.rows_rejected == 1
+    assert [(issue.code, issue.source_row) for issue in result.issues] == [("missing_required_field", 3)]
+
+
 def test_schedule_parser_deduplicates_identical_meetings(tmp_path):
     row = [1, "M1", "Math", "L1", "", 2, "1-3", "P", 3, "", "01/01/2026", "01/06/2026", "123", "Teacher One"]
     path = tmp_path / "duplicate.xlsx"; _schedule_book(path, [row, row])
